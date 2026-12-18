@@ -159,6 +159,7 @@
       if (dev && dev.state === 'device' && !wasOnline) refreshDeviceData();
     }
     if (!S.selected) renderEmpty();
+    renderSaved();
   }
 
   function renderDeviceList() {
@@ -936,9 +937,15 @@
 
   async function connectAddress(addr, label) {
     const r = await api('/api/devices/connect', { method: 'POST', body: JSON.stringify({ addr }) });
-    if (r.ok) toast(`Connected to ${label || addr}`, 'ok');
-    else toast(`${label || addr}: ${r.message || r.error || 'connection failed'}`, 'err');
-    refreshDevices();
+    if (r.ok) {
+      toast(`Connected to ${label || addr}`, 'ok');
+      refreshDevices();
+      // adb emits a brief 'offline' right after 'device' during connect; settle once more.
+      setTimeout(refreshDevices, 900);
+    } else {
+      toast(`${label || addr}: ${r.message || r.error || 'connection failed'}`, 'err');
+      refreshDevices();
+    }
     return r;
   }
 
