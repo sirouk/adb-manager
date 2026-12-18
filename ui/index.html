@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>ADB Manager</title>
+  <meta name="theme-color" content="#0a0c0f">
+  <meta name="description" content="Android devices, app installs and shell">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" href="/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="/vendor/xterm.css">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar">
+      <header class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="28" height="28">
+            <rect x="2" y="2" width="28" height="28" rx="8" fill="#3ddc84" fill-opacity="0.14"/>
+            <rect x="9" y="5" width="14" height="22" rx="3.5" fill="none" stroke="#3ddc84" stroke-width="1.8"/>
+            <path d="M12.5 13.5l2.5 2-2.5 2" fill="none" stroke="#3ddc84" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M17 18h3.5" stroke="#3ddc84" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div>
+          <h1>ADB Manager</h1>
+          <span class="sub">devices · apps · shell</span>
+        </div>
+      </header>
+
+      <div id="adb-status" class="adb-status"></div>
+
+      <div class="sidebar-label">
+        <span>Devices</span>
+        <button id="refresh-devices" class="icon-btn" title="Refresh devices" aria-label="Refresh devices">
+          <svg viewBox="0 0 20 20" width="14" height="14"><path d="M16.3 8.2A6.5 6.5 0 1 0 16.5 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M16.8 4.4v4h-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+      <div id="device-list" class="device-list"></div>
+
+      <div class="sidebar-actions">
+        <button id="open-connect" class="btn ghost wide">
+          <svg viewBox="0 0 20 20" width="15" height="15"><path d="M10 3v14M3 10h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          Connect over Wi-Fi
+        </button>
+      </div>
+
+      <footer class="sidebar-foot">
+        <span class="foot-note">USB or wireless ADB · installs, packages, shell</span>
+      </footer>
+    </aside>
+
+    <main class="main">
+      <section id="empty-state" class="empty"></section>
+
+      <section id="device-view" class="device-view hidden">
+        <header class="device-header" id="device-header"></header>
+        <nav class="tabs" id="tabs" role="tablist">
+          <button role="tab" data-tab="apps" class="tab active">Apps</button>
+          <button role="tab" data-tab="shell" class="tab">Shell</button>
+        </nav>
+
+        <section id="tab-apps" class="tab-panel">
+          <div class="install-card card">
+            <div class="install-drop" id="install-drop" tabindex="0" role="button" aria-label="Choose an APK to install">
+              <input type="file" id="apk-input" accept=".apk,application/vnd.android.package-archive" hidden>
+              <div class="install-drop-inner" id="install-drop-inner"></div>
+            </div>
+            <div class="install-footer">
+              <div class="install-options">
+                <label class="check"><input type="checkbox" id="opt-reinstall" checked><span>Replace existing app <code>-r</code></span></label>
+                <label class="check"><input type="checkbox" id="opt-downgrade"><span>Allow version downgrade <code>-d</code></span></label>
+                <label class="check"><input type="checkbox" id="opt-grant"><span>Grant all runtime permissions <code>-g</code></span></label>
+              </div>
+              <button id="install-btn" class="btn primary" disabled>Install APK</button>
+            </div>
+            <div class="install-progress hidden" id="install-progress">
+              <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+              <div class="progress-label" id="progress-label"></div>
+            </div>
+            <div class="install-result hidden" id="install-result"></div>
+          </div>
+
+          <div class="packages-card card">
+            <div class="packages-head">
+              <div class="packages-title">
+                <h2>Installed apps</h2>
+                <span id="packages-count" class="count"></span>
+              </div>
+              <div class="packages-tools">
+                <div class="segmented" id="pkg-filter" role="tablist">
+                  <button data-kind="user" class="seg active">User</button>
+                  <button data-kind="system" class="seg">System</button>
+                  <button data-kind="all" class="seg">All</button>
+                </div>
+                <div class="search">
+                  <svg viewBox="0 0 20 20" width="14" height="14"><circle cx="8.5" cy="8.5" r="5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12.4 12.4L17 17" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+                  <input id="pkg-search" type="search" placeholder="Filter packages" autocomplete="off" spellcheck="false">
+                </div>
+                <button id="pkg-refresh" class="icon-btn" title="Reload packages" aria-label="Reload packages">
+                  <svg viewBox="0 0 20 20" width="15" height="15"><path d="M16.3 8.2A6.5 6.5 0 1 0 16.5 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M16.8 4.4v4h-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+              </div>
+            </div>
+            <div id="packages-list" class="packages-list"></div>
+          </div>
+        </section>
+
+        <section id="tab-shell" class="tab-panel hidden">
+          <div class="shell-toolbar">
+            <div class="shell-meta">
+              <span class="dot" id="shell-dot"></span>
+              <span id="shell-status-text">idle</span>
+            </div>
+            <div class="shell-actions">
+              <button id="shell-new" class="btn ghost small">New session</button>
+              <button id="shell-clear" class="btn ghost small">Clear</button>
+              <button id="shell-end" class="btn ghost small">Send EOF</button>
+            </div>
+          </div>
+          <div id="terminal" class="terminal"></div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toasts" class="toasts"></div>
+
+  <script src="/vendor/xterm.js"></script>
+  <script src="/vendor/addon-fit.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

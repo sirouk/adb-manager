@@ -1,0 +1,160 @@
+# ADB Manager
+
+A small, fast, native-feeling manager for Android devices over USB or Wi-Fi:
+**see your devices, install APKs, uninstall apps, and open a real shell.**
+
+It is built the same way on every platform:
+
+- **Core** (`core/`, Rust): speaks the ADB wire protocol directly to the local adb
+  server (host queries, transport switching, `shell,v2` with PTY/exit codes,
+  sync file push) and serves a local HTTP + WebSocket API with the web UI embedded.
+- **UI** (`ui/`): a dependency-free, installable PWA (no framework, no build step;
+  xterm.js is vendored for the terminal).
+- **Desktop app** (`src-tauri/`): a Tauri 2 shell that embeds the core in-process on
+  a random loopback port and shows the same UI in a native window.
+  Produces a macOS `.app` / `.dmg` on macOS, and an `.exe` / `.msi` on Windows.
+
+Everything is localhost-only by default. No cloud, no accounts, no telemetry.
+
+## Features
+
+- **Devices** — live list (USB / Wi-Fi / emulator) via `host:track-devices-l`,
+  with model, serial, state (`device`, `unauthorized`, `offline`, …).
+- **Connect over Wi-Fi** — `adb connect`, `adb disconnect`, and Android 11+
+  wireless-debugging **pairing** (`host:pair:<code>:<addr>`). The device talks to
+  ADB over your local network — no cable needed once paired.
+- **Install** — drag & drop or pick an APK. It is pushed to `/data/local/tmp` over
+  the sync protocol with a live progress bar, then installed with `pm install`
+  (`-r` replace, `-d` downgrade, `-g` grant permissions).
+- **Apps** — installed packages (User / System / All), search filter, one-click
+  uninstall (system apps: uninstall for user 0), with confirmation.
+- **Shell** — interactive PTY shell (`shell,v2,pty`) rendered with xterm.js:
+  colors, resize, Ctrl-C, EOF, multiple sessions.
+- **ADB auto-setup** — if `adb` isn't found (override, `$ADB_PATH`, managed
+  download, Android SDK, `PATH`), the core can download Google's platform-tools
+  and start the adb server itself.
+
+The phone side is plain Android: enable *Developer options → USB debugging* (and
+*Wireless debugging* for Wi-Fi). The app only talks to the device through the
+standard adb server on your own machine.
+
+## Quick start
+
+### One-command install
+
+```sh
+./install.sh              # macOS: builds and installs ~/Applications/ADB Manager.app
+                          # Windows (Git Bash): builds and installs ADB Manager.exe
+                          # Linux: installs the adb-manager-core daemon to ~/.local/bin
+./install.sh --core-only  # any OS: just the adb-manager-core binary (~/.local/bin)
+```
+
+### Building packages
+
+| Target | Command (on that OS) | Output |
+| --- | --- | --- |
+| macOS (Apple silicon or Intel) | `npm run build:mac` or `npm run build` | `target/release/bundle/macos/ADB Manager.app`, `target/release/bundle/dmg/*.dmg` |
+| Windows (x64) | `powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1` or `npm run build` | `target/release/bundle/nsis/*-setup.exe`, `target/release/bundle/msi/*.msi` |
+| Linux core / PWA | `cargo build -p adb-manager-core --release` | `target/release/adb-manager-core` |
+
+CI (`.github/workflows/ci.yml`) runs the tests on all three OSes and builds
+artifacts for macOS arm64 + x64, Windows x64 (installers) and Linux x64 (core)
+on every push.
+
+### Desktop app (macOS / Windows)
+
+Prerequisites: Rust (stable) and Node (for the Tauri CLI), plus the usual
+platform toolchain (Xcode command line tools on macOS; WebView2 + MSVC build
+tools on Windows).
+
+```sh
+npm install
+npm run app          # tauri dev — runs the native window
+npm run build        # tauri build — bundles the app
+```
+
+Build outputs:
+
+- macOS: `target/release/bundle/macos/ADB Manager.app` and
+  `target/release/bundle/dmg/ADB Manager_0.1.0_aarch64.dmg` (arch depends on host).
+- Windows: `target/release/bundle/nsis/ADB Manager_0.1.0_x64-setup.exe` and
+  `target/release/bundle/msi/...`
+
+### Browser / PWA mode (any OS, including Linux)
+
+```sh
+cargo run -p adb-manager-core --release -- serve --open
+```
+
+Opens `http://127.0.0.1:8787/`. The page registers a service worker and manifest,
+so Chrome/Edge can install it as a standalone app (the *install app* icon in the
+address bar).
+
+Options: `--port PORT` (0 = random), `--bind ADDR`, `--token TOKEN`,
+`--adb-path PATH`, `--open`. Binding to a non-loopback address auto-generates a
+token (required as `?token=…` or `Authorization: Bearer …`) — handy if you want to
+open the UI from another machine while adb runs here.
+
+`adb-manager-core doctor` prints adb binary, server and device status.
+
+## Architecture
+
+```
+ui/                 embedded PWA (index.html, app.css, app.js, sw.js, manifest, xterm)
+core/               Rust library + `adb-manager-core` binary
+  src/protocol.rs   ADB wire protocol client (host, transport, shell v2, sync)
+  src/adb.rs        adb binary discovery, platform-tools download, server control
+  src/server.rs     HTTP/WS API (axum) + auth + static UI, device monitor
+  src/testkit.rs    in-process fake adb server for tests/demos
+src-tauri/          Tauri 2 desktop shell (macOS .app, Windows .exe)
+```
+
+Why one core and two shells: the ADB protocol lives in one Rust crate that runs
+identically on macOS/Windows/Linux. The PWA needs nothing installed beyond the
+core binary (and works from a phone browser if you bind to LAN with a token); the
+Tauri app adds a native window, dock icon and bundle without duplicating any
+logic — it calls `server::run_in_background()` and loads the same URL.
+
+### HTTP API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/status` | Adb status + cached device list |
+| POST | `/api/adb/setup` | Locate/download adb, start server |
+| POST | `/api/adb/server/restart` | `adb kill-server` + start |
+| POST | `/api/adb/path` | `{ "path": "…/adb" }` override binary |
+| GET | `/api/devices` | Refresh device list |
+| POST | `/api/devices/connect` | `{ "addr": "ip[:port]" }` |
+| POST | `/api/devices/disconnect` | `{ "addr": "ip[:port]" }` |
+| POST | `/api/devices/pair` | `{ "addr": "ip:port", "code": "123456" }` |
+| GET | `/api/devices/{serial}/overview` | Manufacturer, model, Android, SDK |
+| GET | `/api/devices/{serial}/packages?kind=user\|system\|all` | Installed packages |
+| POST | `/api/devices/{serial}/install` | multipart: `file` (APK), optional `options` JSON |
+| POST | `/api/devices/{serial}/uninstall` | `{ "package": "…", "user0": false, "keepData": false }` |
+| WS | `/ws` | Server events: snapshot, devices, adb status, install jobs |
+| WS | `/ws/shell?serial=…&pty=1&cols=…&rows=…` | Interactive shell; binary output, JSON input |
+
+## Testing
+
+```sh
+cargo test                                   # protocol + API tests against the fake adb server
+cargo run --example fake_adb -- 15037        # fake adb server for UI work
+ANDROID_ADB_SERVER_PORT=15037 cargo run -p adb-manager-core -- serve
+```
+
+The fake server implements `host:version`, `host:devices-l`, `host:track-devices-l`,
+`host:connect/disconnect/pair`, `shell,v2,raw`, legacy `shell:`, `shell,v2,pty`
+(echo + resize + exit) and `sync:` SEND — so the whole app can be exercised
+without a phone. Real devices were validated against the same flows by the unit
+tests of the protocol client; on a machine with `adb` and a device you can run
+`adb-manager-core doctor`.
+
+## Notes and limits
+
+- Only one process should own the adb server at a time; the app reuses an existing
+  server if one is on port 5037 (`ANDROID_ADB_SERVER_PORT` respected).
+- Install uses `pm install` of a pushed file rather than `adb install` streaming;
+  it works on all Android versions and lets the UI show upload and push progress
+  separately. Split APKs / AAB bundles are not supported yet.
+- Uninstalling a preinstalled system app removes it for the current user only.
+- The macOS app is ad-hoc signed unless you configure signing in `tauri.conf.json`.

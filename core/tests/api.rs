@@ -1,0 +1,230 @@
+//! End-to-end tests of the HTTP/WS daemon against the in-process fake adb server.
+
+use adb_manager_core::server::{self, Config};
+use adb_manager_core::testkit;
+use futures_util::{SinkExt, StreamExt};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+async fn http(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("").to_string();
+    (status, body)
+}
+
+fn parse_json(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("bad json {e}: {body}"))
+}
+
+async fn setup() -> (std::net::SocketAddr, testkit::FakeAdb, tempfile::TempDir) {
+    let fake = testkit::start_fake_adb(0).await.unwrap();
+    std::env::set_var("ANDROID_ADB_SERVER_PORT", fake.port.to_string());
+    let dir = tempfile::tempdir().unwrap();
+    let fake_adb = dir.path().join(if cfg!(windows) { "adb.exe" } else { "adb" });
+    std::fs::write(&fake_adb, b"#!/bin/sh\nexit 0\n").unwrap();
+    let config = Config {
+        port: 0,
+        adb_path: Some(fake_adb),
+        ..Config::default()
+    };
+    let state = server::build_state(&config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        server::serve(listener, state).await.unwrap();
+    });
+    // Wait for the device monitor to populate the snapshot.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    (addr, fake, dir)
+}
+
+#[tokio::test]
+async fn api_devices_packages_and_actions() {
+    let (addr, _fake, _dir) = setup().await;
+
+    let (status, body) = http(addr, "GET", "/api/status", None, b"").await;
+    assert_eq!(status, 200);
+    let v = parse_json(&body);
+    assert_eq!(v["adb"]["ready"], true);
+    assert_eq!(v["devices"].as_array().unwrap().len(), 2);
+
+    let (_, body) = http(addr, "GET", "/api/devices/FAKE123/packages?kind=user", None, b"").await;
+    let v = parse_json(&body);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["packages"].as_array().unwrap().len(), 2);
+    assert_eq!(v["packages"][0]["package"], "com.example.app");
+
+    let (_, body) = http(addr, "GET", "/api/devices/FAKE123/overview", None, b"").await;
+    let v = parse_json(&body);
+    assert_eq!(v["model"], "Pixel 7");
+    assert_eq!(v["android"], "14");
+
+    let (_, body) = http(
+        addr,
+        "POST",
+        "/api/devices/FAKE123/uninstall",
+        Some("application/json"),
+        br#"{"package":"com.other"}"#,
+    )
+    .await;
+    let v = parse_json(&body);
+    assert_eq!(v["ok"], true);
+
+    let (_, body) = http(
+        addr,
+        "POST",
+        "/api/devices/FAKE123/uninstall",
+        Some("application/json"),
+        br#"{"package":"com.system.locked"}"#,
+    )
+    .await;
+    let v = parse_json(&body);
+    assert_eq!(v["ok"], false);
+    assert!(v["message"].as_str().unwrap().contains("Failure"));
+
+    let (_, body) = http(
+        addr,
+        "POST",
+        "/api/devices/pair",
+        Some("application/json"),
+        br#"{"addr":"10.0.0.5:37000","code":"123456"}"#,
+    )
+    .await;
+    let v = parse_json(&body);
+    assert_eq!(v["ok"], true);
+
+    let (_, body) = http(
+        addr,
+        "POST",
+        "/api/devices/connect",
+        Some("application/json"),
+        br#"{"addr":"10.0.0.5"}"#,
+    )
+    .await;
+    let v = parse_json(&body);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["message"], "connected to 10.0.0.5:5555");
+
+    let (status, body) = http(addr, "GET", "/", None, b"").await;
+    assert_eq!(status, 200);
+    assert!(body.contains("ADB Manager"));
+}
+
+#[tokio::test]
+async fn ws_events_and_shell() {
+    let (addr, fake, _dir) = setup().await;
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = msg.into_text().unwrap();
+    let v = parse_json(&text);
+    assert_eq!(v["type"], "snapshot");
+    assert_eq!(v["devices"].as_array().unwrap().len(), 2);
+    ws.close(None).await.unwrap();
+
+    let (mut shell, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/ws/shell?serial=FAKE123&pty=1&cols=90&rows=25&term=xterm-256color"
+    ))
+    .await
+    .unwrap();
+    let mut seen = String::new();
+    let mut got_ready = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let msg = match tokio::time::timeout(Duration::from_millis(400), shell.next()).await {
+            Ok(Some(Ok(m))) => m,
+            _ => continue,
+        };
+        match msg {
+            WsMessage::Text(t) => {
+                if t.contains("\"ready\"") {
+                    got_ready = true;
+                    shell
+                        .send(WsMessage::text(r#"{"t":"resize","rows":40,"cols":120}"#))
+                        .await
+                        .unwrap();
+                    shell
+                        .send(WsMessage::text(r#"{"t":"in","d":"ping\r"}"#))
+                        .await
+                        .unwrap();
+                }
+                if t.contains("\"exit\"") {
+                    break;
+                }
+            }
+            WsMessage::Binary(b) => {
+                seen.push_str(&String::from_utf8_lossy(&b));
+                if seen.contains("ping") && seen.contains("welcome") {
+                    shell
+                        .send(WsMessage::text(r#"{"t":"close"}"#))
+                        .await
+                        .unwrap();
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(got_ready, "shell ready handshake");
+    assert!(seen.contains("welcome to fake shell"));
+    assert!(seen.contains("ping"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(fake.resizes.lock().unwrap().contains(&(40, 120)));
+}
+
+#[tokio::test]
+async fn auth_token_required_when_configured() {
+    let fake = testkit::start_fake_adb(0).await.unwrap();
+    std::env::set_var("ANDROID_ADB_SERVER_PORT", fake.port.to_string());
+    let dir = tempfile::tempdir().unwrap();
+    let fake_adb = dir.path().join(if cfg!(windows) { "adb.exe" } else { "adb" });
+    std::fs::write(&fake_adb, b"x").unwrap();
+    let state = server::build_state(&Config {
+        port: 0,
+        token: Some("secret123".to_string()),
+        adb_path: Some(fake_adb),
+        ..Config::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        server::serve(listener, state).await.unwrap();
+    });
+
+    let (status, _) = http(addr, "GET", "/api/status", None, b"").await;
+    assert_eq!(status, 401);
+    let (status, _) = http(addr, "GET", "/api/status?token=secret123", None, b"").await;
+    assert_eq!(status, 200);
+    let (status, _) = http(addr, "GET", "/", None, b"").await;
+    assert_eq!(status, 401);
+    let (status, _) = http(addr, "GET", "/?token=secret123", None, b"").await;
+    assert_eq!(status, 200);
+}

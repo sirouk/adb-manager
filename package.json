@@ -1,0 +1,18 @@
+{
+  "name": "adb-manager",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ADB Manager: Android devices, app installs and shell. Desktop app + local PWA.",
+  "scripts": {
+    "dev": "cargo run -p adb-manager-core -- serve --open",
+    "core": "cargo run -p adb-manager-core --release -- serve --open",
+    "app": "tauri dev",
+    "build": "tauri build",
+    "build:mac": "bash scripts/build-macos.sh",
+    "build:core": "cargo build -p adb-manager-core --release",
+    "test": "cargo test"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
+  }
+}
