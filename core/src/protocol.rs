@@ -526,3 +526,104 @@ where
         ))),
     }
 }
+
+/// Runs a command and returns its raw stdout bytes (for binary output such as
+/// `screencap -p`). Stderr is discarded.
+pub async fn run_command_bytes(serial: &str, command: &str) -> Result<Vec<u8>> {
+    let service = format!("shell,v2,raw:{command}");
+    match open_service(serial, &service).await {
+        Ok(mut stream) => {
+            let mut stdout = Vec::new();
+            loop {
+                let mut header = [0u8; 5];
+                match stream.read_exact(&mut header).await {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e.into()),
+                }
+                let id = header[0];
+                let len =
+                    u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+                if len > 256 * 1024 * 1024 {
+                    return Err(AdbError::protocol("command output too large"));
+                }
+                let mut data = vec![0u8; len];
+                if len > 0 {
+                    stream.read_exact(&mut data).await?;
+                }
+                match id {
+                    SHELL_STDOUT => stdout.extend_from_slice(&data),
+                    SHELL_EXIT => break,
+                    _ => {}
+                }
+            }
+            Ok(stdout)
+        }
+        Err(AdbError::Adb(_)) => {
+            let mut stream = open_service(serial, &format!("shell:{command}")).await?;
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).await?;
+            Ok(out)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Downloads a file from the device using the sync `RECV` request.
+pub async fn pull_file_bytes(serial: &str, remote: &str) -> Result<Vec<u8>> {
+    let mut stream = open_service(serial, "sync:").await?;
+    let mut head = Vec::with_capacity(8 + remote.len());
+    head.extend_from_slice(b"RECV");
+    head.extend_from_slice(&(remote.len() as u32).to_le_bytes());
+    head.extend_from_slice(remote.as_bytes());
+    stream.write_all(&head).await?;
+
+    let mut data = Vec::new();
+    loop {
+        let mut header = [0u8; 8];
+        stream.read_exact(&mut header).await?;
+        let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        match &header[..4] {
+            b"DATA" => {
+                if data.len() + len > 1024 * 1024 * 1024 {
+                    return Err(AdbError::protocol("file too large"));
+                }
+                let start = data.len();
+                data.resize(start + len, 0);
+                stream.read_exact(&mut data[start..]).await?;
+            }
+            b"DONE" => break,
+            b"FAIL" => {
+                let mut msg = vec![0u8; len.min(4096)];
+                if len > 0 {
+                    stream.read_exact(&mut msg).await?;
+                }
+                let text = String::from_utf8_lossy(&msg).trim().to_string();
+                return Err(AdbError::Adb(if text.is_empty() {
+                    "pull failed".to_string()
+                } else {
+                    text
+                }));
+            }
+            other => {
+                return Err(AdbError::protocol(format!(
+                    "unexpected sync response {:?}",
+                    String::from_utf8_lossy(other)
+                )))
+            }
+        }
+    }
+    let mut quit = [0u8; 8];
+    quit[..4].copy_from_slice(b"QUIT");
+    let _ = stream.write_all(&quit).await;
+    Ok(data)
+}
+
+/// Switches the device's adbd into TCP mode on `port` (`adb tcpip`).
+pub async fn enable_tcpip(serial: &str, port: u16) -> Result<()> {
+    let mut stream = open_service(serial, &format!("tcpip:{port}")).await?;
+    // The device restarts adbd; the response is either a short message or EOF.
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), stream.read_to_end(&mut buf)).await;
+    Ok(())
+}

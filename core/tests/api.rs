@@ -266,3 +266,116 @@ async fn auth_token_required_when_configured() {
     let (status, _) = http(addr, "GET", "/?token=secret123", None, b"").await;
     assert_eq!(status, 200);
 }
+
+async fn http_bytes(addr: std::net::SocketAddr, path: &str) -> (u16, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(buf.len());
+    let head = String::from_utf8_lossy(&buf[..split]).into_owned();
+    let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    (status, buf[split..].to_vec())
+}
+
+#[tokio::test]
+async fn api_stats_files_app_and_logcat() {
+    let _guard = serial();
+    let (addr, _fake, _dir) = setup().await;
+
+    let (_, body) = http(addr, "GET", "/api/devices/FAKE123/stats", None, b"").await;
+    let v = parse_json(&body);
+    assert_eq!(v["battery"]["level"], 80);
+    assert_eq!(v["battery"]["charging"], true);
+    assert_eq!(v["battery"]["temperature"], 30.0);
+    assert_eq!(v["ip"], "192.168.1.50");
+    assert_eq!(v["storage"]["total"], 1000000u64 * 1024);
+    assert_eq!(v["memory"]["total"], 2000000u64 * 1024);
+
+    let (_, body) = http(addr, "GET", "/api/devices/FAKE123/overview", None, b"").await;
+    let v = parse_json(&body);
+    assert_eq!(v["build"], "FAKE.1.2");
+
+    let (status, bytes) = http_bytes(addr, "/api/devices/FAKE123/screenshot").await;
+    assert_eq!(status, 200);
+    assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+
+    let (_, body) = http(addr, "GET", "/api/devices/FAKE123/files?path=/sdcard", None, b"").await;
+    let v = parse_json(&body);
+    assert_eq!(v["entries"][0]["name"], "Download");
+    assert_eq!(v["entries"][0]["dir"], true);
+    assert_eq!(v["entries"][1]["name"], "note.txt");
+    assert_eq!(v["entries"][1]["size"], 42);
+
+    let (status, bytes) =
+        http_bytes(addr, "/api/devices/FAKE123/files/download?path=/sdcard/note.txt").await;
+    assert_eq!(status, 200);
+    assert_eq!(bytes, b"hello from device\n");
+
+    let (_, body) = http(
+        addr,
+        "POST",
+        "/api/devices/FAKE123/files/mkdir",
+        Some("application/json"),
+        br#"{"path":"/sdcard/newdir"}"#,
+    )
+    .await;
+    assert_eq!(parse_json(&body)["ok"], true);
+    let (_, body) = http(
+        addr,
+        "POST",
+        "/api/devices/FAKE123/files/delete",
+        Some("application/json"),
+        br#"{"path":"/sdcard/note.txt"}"#,
+    )
+    .await;
+    assert_eq!(parse_json(&body)["ok"], true);
+
+    let (_, body) = http(
+        addr,
+        "GET",
+        "/api/devices/FAKE123/app/info?package=com.example.app",
+        None,
+        b"",
+    )
+    .await;
+    let v = parse_json(&body);
+    assert_eq!(v["version_name"], "1.2.3");
+    assert_eq!(v["version_code"], "42");
+    assert_eq!(v["target_sdk"], "33");
+
+    let (_, body) = http(
+        addr,
+        "POST",
+        "/api/devices/FAKE123/app/stop",
+        Some("application/json"),
+        br#"{"package":"com.example.app"}"#,
+    )
+    .await;
+    assert_eq!(parse_json(&body)["ok"], true);
+    let (_, body) = http(
+        addr,
+        "POST",
+        "/api/devices/FAKE123/app/clear",
+        Some("application/json"),
+        br#"{"package":"com.example.app"}"#,
+    )
+    .await;
+    assert_eq!(parse_json(&body)["ok"], true);
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/logcat?serial=FAKE123"))
+        .await
+        .unwrap();
+    let mut text = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !text.contains("FakeTag") {
+        if let Ok(Some(Ok(WsMessage::Binary(b)))) =
+            tokio::time::timeout(Duration::from_millis(300), ws.next()).await
+        {
+            text.push_str(&String::from_utf8_lossy(&b));
+        }
+    }
+    assert!(text.contains("FakeTag"), "logcat stream: {text:?}");
+    let _ = ws.close(None).await;
+}

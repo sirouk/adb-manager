@@ -20,6 +20,7 @@ use futures_util::{SinkExt, StreamExt};
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -470,7 +471,7 @@ async fn api_overview(AxPath(serial): AxPath<String>) -> Response {
     if !valid_serial(&serial) {
         return err_json(StatusCode::BAD_REQUEST, "bad serial");
     }
-    let cmd = "getprop ro.product.manufacturer; getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.product.device";
+    let cmd = "getprop ro.product.manufacturer; getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.product.device; getprop ro.build.display.id; getprop ro.build.version.security_patch";
     match protocol::run_command(&serial, cmd).await {
         Ok(out) => {
             let lines: Vec<String> = out
@@ -486,6 +487,8 @@ async fn api_overview(AxPath(serial): AxPath<String>) -> Response {
                 "android": get(2),
                 "sdk": get(3),
                 "codename": get(4),
+                "build": get(5),
+                "security_patch": get(6),
             }))
         }
         Err(e) => adb_err(e),
@@ -762,6 +765,578 @@ async fn run_install_task(
 }
 
 // ---------------------------------------------------------------------------
+// Overview stats, screenshots, device control
+// ---------------------------------------------------------------------------
+
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn valid_remote_path(path: &str) -> bool {
+    let p = path.trim();
+    !p.is_empty()
+        && p.starts_with('/')
+        && p.len() < 1024
+        && !p.contains('\0')
+        && !p.contains('\n')
+        && !p.contains('\r')
+}
+
+async fn api_stats(AxPath(serial): AxPath<String>) -> Response {
+    if !valid_serial(&serial) {
+        return err_json(StatusCode::BAD_REQUEST, "bad serial");
+    }
+    let cmd = "echo @@BAT; dumpsys battery; echo @@DF; df /data 2>/dev/null; echo @@MEM; cat /proc/meminfo 2>/dev/null; echo @@IP; ip -f inet addr show wlan0 2>/dev/null; ip route 2>/dev/null; echo @@UP; cat /proc/uptime 2>/dev/null";
+    let out = match protocol::run_command(&serial, cmd).await {
+        Ok(o) => o,
+        Err(e) => return adb_err(e),
+    };
+    let mut sections: BTreeMap<&str, String> = BTreeMap::new();
+    let mut current = "";
+    for line in out.stdout.lines() {
+        if let Some(marker) = line.trim().strip_prefix("@@") {
+            current = match marker {
+                "BAT" => "bat",
+                "DF" => "df",
+                "MEM" => "mem",
+                "IP" => "ip",
+                "UP" => "up",
+                _ => "",
+            };
+            sections.entry(current).or_default();
+            continue;
+        }
+        if !current.is_empty() {
+            sections.entry(current).or_default().push_str(line);
+            sections.get_mut(current).unwrap().push('\n');
+        }
+    }
+
+    // Battery
+    let bat = sections.get("bat").cloned().unwrap_or_default();
+    let field = |key: &str| -> Option<String> {
+        bat.lines()
+            .find_map(|l| l.trim().strip_prefix(key))
+            .map(|v| v.trim().to_string())
+    };
+    let level = field("level:").and_then(|v| v.parse::<i64>().ok());
+    let status = field("status:").and_then(|v| v.parse::<i64>().ok());
+    let temperature = field("temperature:")
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|t| (t / 10.0 * 10.0).round() / 10.0);
+    let powered = ["AC powered:", "USB powered:", "Wireless powered:"]
+        .iter()
+        .any(|k| field(k).as_deref() == Some("true"));
+    let charging = powered || matches!(status, Some(2) | Some(5));
+
+    // Storage (/data): Filesystem 1K-blocks Used Available Use% Mounted
+    let mut storage = serde_json::Value::Null;
+    if let Some(df) = sections.get("df") {
+        for line in df.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 6 && cols.last() == Some(&"/data") {
+                let parse = |i: usize| cols.get(i).and_then(|v| v.parse::<u64>().ok());
+                if let (Some(total), Some(used), Some(avail)) = (parse(1), parse(2), parse(3)) {
+                    storage = json!({
+                        "total": total * 1024,
+                        "used": used * 1024,
+                        "free": avail * 1024,
+                    });
+                }
+                break;
+            }
+        }
+    }
+
+    // Memory
+    let mem_text = sections.get("mem").cloned().unwrap_or_default();
+    let kb = |key: &str| -> Option<u64> {
+        mem_text.lines().find_map(|l| {
+            let rest = l.strip_prefix(key)?;
+            rest.trim()
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+    };
+    let mut memory = serde_json::Value::Null;
+    if let Some(total) = kb("MemTotal:") {
+        let available = kb("MemAvailable:").or_else(|| kb("MemFree:"));
+        memory = json!({
+            "total": total * 1024,
+            "available": available.map(|v| v * 1024),
+        });
+    }
+
+    // Network
+    let ip_text = sections.get("ip").cloned().unwrap_or_default();
+    let mut ip = None;
+    for line in ip_text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("inet ") {
+            ip = rest.split('/').next().map(|s| s.to_string());
+            break;
+        }
+    }
+    if ip.is_none() {
+        for line in ip_text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if let Some(idx) = cols.iter().position(|c| *c == "src") {
+                ip = cols.get(idx + 1).map(|s| s.to_string());
+                break;
+            }
+        }
+    }
+
+    let uptime = sections
+        .get("up")
+        .and_then(|t| t.split_whitespace().next())
+        .and_then(|v| v.parse::<f64>().ok());
+
+    ok_json(json!({
+        "ok": true,
+        "battery": { "level": level, "charging": charging, "temperature": temperature },
+        "storage": storage,
+        "memory": memory,
+        "ip": ip,
+        "uptime": uptime,
+    }))
+}
+
+async fn api_screenshot(AxPath(serial): AxPath<String>) -> Response {
+    if !valid_serial(&serial) {
+        return err_json(StatusCode::BAD_REQUEST, "bad serial");
+    }
+    match protocol::run_command_bytes(&serial, "screencap -p").await {
+        Ok(bytes) if bytes.starts_with(&[0x89, b'P', b'N', b'G']) => (
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(_) => err_json(StatusCode::BAD_GATEWAY, "device did not return a PNG screenshot"),
+        Err(e) => adb_err(e),
+    }
+}
+
+fn downloads_dir() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() {
+        downloads
+    } else {
+        crate::adb::app_data_dir()
+    }
+}
+
+async fn api_screenshot_save(AxPath(serial): AxPath<String>) -> Response {
+    if !valid_serial(&serial) {
+        return err_json(StatusCode::BAD_REQUEST, "bad serial");
+    }
+    match protocol::run_command_bytes(&serial, "screencap -p").await {
+        Ok(bytes) if bytes.starts_with(&[0x89, b'P', b'N', b'G']) => {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let path = downloads_dir().join(format!("adb-manager-screenshot-{nanos}.png"));
+            if let Some(dir) = path.parent() {
+                let _ = tokio::fs::create_dir_all(dir).await;
+            }
+            match tokio::fs::write(&path, &bytes).await {
+                Ok(()) => ok_json(json!({"ok": true, "path": path.display().to_string()})),
+                Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
+        Ok(_) => err_json(StatusCode::BAD_GATEWAY, "device did not return a PNG screenshot"),
+        Err(e) => adb_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ControlRequest {
+    action: String,
+}
+
+async fn device_ip(serial: &str) -> Option<String> {
+    let out = protocol::run_command(serial, "ip route 2>/dev/null").await.ok()?;
+    for line in out.stdout.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if let Some(idx) = cols.iter().position(|c| *c == "src") {
+            if let Some(ip) = cols.get(idx + 1) {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn api_control(AxPath(serial): AxPath<String>, Json(body): Json<ControlRequest>) -> Response {
+    if !valid_serial(&serial) {
+        return err_json(StatusCode::BAD_REQUEST, "bad serial");
+    }
+    let action = body.action.as_str();
+    match action {
+        "reboot" | "recovery" | "bootloader" | "poweroff" => {
+            let cmd = match action {
+                "reboot" => "reboot",
+                "recovery" => "reboot recovery",
+                "bootloader" => "reboot bootloader",
+                _ => "reboot -p",
+            };
+            // The transport usually drops as the device reboots; treat that as success.
+            let message = match protocol::run_command(&serial, cmd).await {
+                Ok(out) if out.exit != 0 => format!(
+                    "{}{}",
+                    out.stdout.trim(),
+                    out.stderr.trim()
+                ),
+                _ => format!("{cmd} sent"),
+            };
+            ok_json(json!({"ok": true, "message": message}))
+        }
+        "wake" | "sleep" => {
+            let cmd = if action == "wake" {
+                "input keyevent KEYCODE_WAKEUP"
+            } else {
+                "input keyevent KEYCODE_SLEEP"
+            };
+            match protocol::run_command(&serial, cmd).await {
+                Ok(_) => ok_json(json!({"ok": true, "message": format!("{action} sent")})),
+                Err(e) => adb_err(e),
+            }
+        }
+        "tcpip" => match protocol::enable_tcpip(&serial, 5555).await {
+            Ok(()) => {
+                let ip = device_ip(&serial).await;
+                let message = match &ip {
+                    Some(ip) => format!("Wireless ADB enabled · connect to {ip}:5555"),
+                    None => "Wireless ADB enabled on port 5555 — connect using the device's IP".to_string(),
+                };
+                ok_json(json!({"ok": true, "message": message, "ip": ip, "port": 5555}))
+            }
+            Err(e) => adb_err(e),
+        },
+        other => err_json(StatusCode::BAD_REQUEST, format!("unknown action: {other}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct PathQuery {
+    path: Option<String>,
+}
+
+#[derive(Serialize)]
+struct FileEntry {
+    name: String,
+    dir: bool,
+    size: Option<u64>,
+}
+
+async fn api_files_list(AxPath(serial): AxPath<String>, Query(q): Query<PathQuery>) -> Response {
+    if !valid_serial(&serial) {
+        return err_json(StatusCode::BAD_REQUEST, "bad serial");
+    }
+    let path = q.path.unwrap_or_else(|| "/sdcard".to_string());
+    if !valid_remote_path(&path) {
+        return err_json(StatusCode::BAD_REQUEST, "invalid path");
+    }
+    let quoted = sh_quote(path.trim());
+    let cmd = format!(
+        "cd {quoted} 2>/dev/null || {{ echo __ADB_ERR__; exit 1; }}; echo __ADB_OK__; for f in *; do [ -e \"$f\" ] || continue; if [ -d \"$f\" ]; then printf 'd\\t0\\t%s\\n' \"$f\"; else s=$(stat -c%s \"$f\" 2>/dev/null); printf 'f\\t%s\\t%s\\n' \"${{s:-0}}\" \"$f\"; fi; done"
+    );
+    let out = match protocol::run_command(&serial, &cmd).await {
+        Ok(o) => o,
+        Err(e) => return adb_err(e),
+    };
+    if !out.stdout.contains("__ADB_OK__") {
+        let msg = out.stderr.trim();
+        return err_json(
+            StatusCode::NOT_FOUND,
+            if msg.is_empty() {
+                format!("cannot open {path}")
+            } else {
+                msg.to_string()
+            },
+        );
+    }
+    let mut entries = Vec::new();
+    let mut in_list = false;
+    for line in out.stdout.lines() {
+        let line = line.trim_end_matches('\r');
+        if !in_list {
+            if line == "__ADB_OK__" {
+                in_list = true;
+            }
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let Some(kind) = parts.next() else { continue };
+        let size = parts.next().and_then(|s| s.parse::<u64>().ok());
+        let Some(name) = parts.next() else { continue };
+        if name.is_empty() || name == "__ADB_ERR__" {
+            continue;
+        }
+        entries.push(FileEntry {
+            name: name.to_string(),
+            dir: kind == "d",
+            size: size.filter(|_| kind != "d"),
+        });
+    }
+    entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    ok_json(json!({"ok": true, "path": path, "entries": entries}))
+}
+
+async fn api_files_download(AxPath(serial): AxPath<String>, Query(q): Query<PathQuery>) -> Response {
+    if !valid_serial(&serial) {
+        return err_json(StatusCode::BAD_REQUEST, "bad serial");
+    }
+    let Some(path) = q.path.filter(|p| valid_remote_path(p)) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid path");
+    };
+    match protocol::pull_file_bytes(&serial, &path).await {
+        Ok(bytes) => {
+            let name = path.rsplit('/').next().unwrap_or("file").to_string();
+            let safe: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || "._- ()".contains(*c))
+                .collect();
+            let disposition = format!("attachment; filename=\"{}\"", if safe.is_empty() { "file".into() } else { safe });
+            (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (header::CONTENT_DISPOSITION, disposition),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(e) => adb_err(e),
+    }
+}
+
+async fn api_files_upload(
+    AxPath(serial): AxPath<String>,
+    mut multipart: Multipart,
+) -> Response {
+    if !valid_serial(&serial) {
+        return err_json(StatusCode::BAD_REQUEST, "bad serial");
+    }
+    let tmp_dir = std::env::temp_dir().join("adb-manager-uploads");
+    if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = tmp_dir.join(format!("upload-{nanos}.bin"));
+    let mut dir = "/sdcard".to_string();
+    let mut filename: Option<String> = None;
+    let mut size = 0u64;
+
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => return err_json(StatusCode::BAD_REQUEST, format!("upload error: {e}")),
+        };
+        match field.name().unwrap_or("") {
+            "path" => {
+                if let Ok(text) = field.text().await {
+                    if valid_remote_path(&text) {
+                        dir = text.trim().to_string();
+                    }
+                }
+            }
+            "file" => {
+                let original = field.file_name().unwrap_or("file").to_string();
+                let base = original
+                    .rsplit(|c| c == '/' || c == '\\')
+                    .next()
+                    .unwrap_or("file")
+                    .trim()
+                    .to_string();
+                if base.is_empty() || base == "." || base == ".." {
+                    return err_json(StatusCode::BAD_REQUEST, "invalid file name");
+                }
+                filename = Some(base);
+                let mut field = field;
+                let mut file = match tokio::fs::File::create(&tmp_path).await {
+                    Ok(f) => f,
+                    Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                };
+                loop {
+                    match field.chunk().await {
+                        Ok(Some(chunk)) => {
+                            size += chunk.len() as u64;
+                            if let Err(e) = file.write_all(&chunk).await {
+                                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => return err_json(StatusCode::BAD_REQUEST, format!("upload error: {e}")),
+                    }
+                }
+                let _ = file.flush().await;
+            }
+            _ => {}
+        }
+    }
+
+    let Some(name) = filename else {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return err_json(StatusCode::BAD_REQUEST, "no file in the upload");
+    };
+    let remote = format!("{}/{}", dir.trim_end_matches('/'), name);
+    let result = protocol::push_file(&serial, &tmp_path, &remote, 0o644, |_, _| {}).await;
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    match result {
+        Ok(()) => ok_json(json!({"ok": true, "path": remote, "size": size})),
+        Err(e) => adb_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PathRequest {
+    path: String,
+}
+
+async fn api_files_delete(AxPath(serial): AxPath<String>, Json(body): Json<PathRequest>) -> Response {
+    if !valid_serial(&serial) {
+        return err_json(StatusCode::BAD_REQUEST, "bad serial");
+    }
+    let path = body.path.trim();
+    if !valid_remote_path(path) || path == "/" || path.matches('/').count() < 2 {
+        return err_json(StatusCode::BAD_REQUEST, "refusing to delete this path");
+    }
+    let cmd = format!("rm -rf {}", sh_quote(path));
+    match protocol::run_command(&serial, &cmd).await {
+        Ok(out) if out.exit == 0 => ok_json(json!({"ok": true})),
+        Ok(out) => err_json(
+            StatusCode::BAD_GATEWAY,
+            if out.stderr.trim().is_empty() { "delete failed".into() } else { out.stderr.trim().to_string() },
+        ),
+        Err(e) => adb_err(e),
+    }
+}
+
+async fn api_files_mkdir(AxPath(serial): AxPath<String>, Json(body): Json<PathRequest>) -> Response {
+    if !valid_serial(&serial) {
+        return err_json(StatusCode::BAD_REQUEST, "bad serial");
+    }
+    let path = body.path.trim();
+    if !valid_remote_path(path) {
+        return err_json(StatusCode::BAD_REQUEST, "invalid path");
+    }
+    let cmd = format!("mkdir -p {}", sh_quote(path));
+    match protocol::run_command(&serial, &cmd).await {
+        Ok(out) if out.exit == 0 => ok_json(json!({"ok": true, "path": path})),
+        Ok(out) => err_json(
+            StatusCode::BAD_GATEWAY,
+            if out.stderr.trim().is_empty() { "mkdir failed".into() } else { out.stderr.trim().to_string() },
+        ),
+        Err(e) => adb_err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App actions (stop, clear data, info)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct AppRequest {
+    package: String,
+}
+
+#[derive(Deserialize)]
+struct AppInfoQuery {
+    package: String,
+}
+
+async fn api_app_stop(AxPath(serial): AxPath<String>, Json(body): Json<AppRequest>) -> Response {
+    if !valid_serial(&serial) || !valid_package(&body.package) {
+        return err_json(StatusCode::BAD_REQUEST, "bad serial or package");
+    }
+    let cmd = format!("am force-stop {}", sh_quote(&body.package));
+    match protocol::run_command(&serial, &cmd).await {
+        Ok(_) => ok_json(json!({"ok": true, "message": format!("{} stopped", body.package)})),
+        Err(e) => adb_err(e),
+    }
+}
+
+async fn api_app_clear(AxPath(serial): AxPath<String>, Json(body): Json<AppRequest>) -> Response {
+    if !valid_serial(&serial) || !valid_package(&body.package) {
+        return err_json(StatusCode::BAD_REQUEST, "bad serial or package");
+    }
+    let cmd = format!("pm clear {}", sh_quote(&body.package));
+    match protocol::run_command(&serial, &cmd).await {
+        Ok(out) => {
+            let text = format!("{}{}", out.stdout, out.stderr);
+            let ok = text.contains("Success");
+            let message = last_meaningful_line(text.trim()).unwrap_or_else(|| "pm clear failed".into());
+            ok_json(json!({"ok": ok, "message": message}))
+        }
+        Err(e) => adb_err(e),
+    }
+}
+
+async fn api_app_info(AxPath(serial): AxPath<String>, Query(q): Query<AppInfoQuery>) -> Response {
+    if !valid_serial(&serial) || !valid_package(&q.package) {
+        return err_json(StatusCode::BAD_REQUEST, "bad serial or package");
+    }
+    let cmd = format!("dumpsys package {}", sh_quote(&q.package));
+    let out = match protocol::run_command(&serial, &cmd).await {
+        Ok(o) => o,
+        Err(e) => return adb_err(e),
+    };
+    let text = out.stdout;
+    let find = |key: &str| -> Option<String> {
+        text.lines().find_map(|line| {
+            let t = line.trim();
+            let rest = t.strip_prefix(key)?;
+            let v = rest.trim().trim_end_matches(',');
+            (!v.is_empty()).then(|| v.to_string())
+        })
+    };
+    let find_token = |key: &str| -> Option<String> {
+        text.lines().find_map(|line| {
+            line.split_whitespace().find_map(|tok| {
+                tok.strip_prefix(key)
+                    .map(|v| v.trim_end_matches(',').to_string())
+                    .filter(|v| !v.is_empty())
+            })
+        })
+    };
+    let version_name = find("versionName=");
+    let version_code = find_token("versionCode=");
+    if version_name.is_none() && version_code.is_none() {
+        return err_json(StatusCode::NOT_FOUND, format!("{} was not found on the device", q.package));
+    }
+    ok_json(json!({
+        "ok": true,
+        "package": q.package,
+        "version_name": version_name,
+        "version_code": version_code,
+        "target_sdk": find_token("targetSdk="),
+        "min_sdk": find_token("minSdk="),
+        "first_install": find("firstInstallTime="),
+        "last_update": find("lastUpdateTime="),
+        "data_dir": find("dataDir="),
+        "code_path": find("codePath="),
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // WebSockets
 // ---------------------------------------------------------------------------
 
@@ -953,6 +1528,115 @@ async fn shell_bridge(socket: WebSocket, q: ShellQuery) {
     to_client.abort();
 }
 
+#[derive(Deserialize)]
+struct LogcatQuery {
+    serial: String,
+}
+
+async fn ws_logcat(Query(q): Query<LogcatQuery>, ws: WebSocketUpgrade) -> Response {
+    if !valid_serial(&q.serial) {
+        return err_json(StatusCode::BAD_REQUEST, "bad serial");
+    }
+    ws.max_message_size(4 * 1024 * 1024)
+        .on_upgrade(move |socket| logcat_bridge(socket, q.serial))
+}
+
+async fn logcat_bridge(socket: WebSocket, serial: String) {
+    use tokio::io::AsyncReadExt;
+    let logcat_cmd = "logcat -v time -T 200 2>/dev/null || logcat -v time";
+    let mut stream = match protocol::open_service(&serial, &format!("shell,v2,raw:{logcat_cmd}")).await {
+        Ok(s) => s,
+        Err(_) => match protocol::open_service(&serial, &format!("shell:{logcat_cmd}")).await {
+            Ok(s) => s,
+            Err(e) => {
+                let mut socket = socket;
+                let _ = socket
+                    .send(Message::Text(
+                        json!({"t": "error", "message": e.to_string()}).to_string().into(),
+                    ))
+                    .await;
+                let _ = socket.close().await;
+                return;
+            }
+        },
+    };
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    // Reader task: device -> websocket
+    let mut reader = tokio::spawn(async move {
+        loop {
+            {
+                let mut header = [0u8; 5];
+                match stream.read_exact(&mut header).await {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(_) => break,
+                }
+                // The first byte of a legacy raw stream is ASCII; detect v2 only if id is small.
+                let id = header[0];
+                let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+                if id > 5 || len > 8 * 1024 * 1024 {
+                    let mut legacy = vec![0u8; 1];
+                    legacy[0] = id;
+                    legacy.extend_from_slice(&header[1..]);
+                    if ws_tx.send(Message::Binary(legacy.into())).await.is_err() {
+                        break;
+                    }
+                    let mut buf = vec![0u8; 16384];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if ws_tx.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                let mut data = vec![0u8; len];
+                if len > 0 && stream.read_exact(&mut data).await.is_err() {
+                    break;
+                }
+                match id {
+                    1 | 2 => {
+                        if !data.is_empty() && ws_tx.send(Message::Binary(data.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    3 => {
+                        let _ = ws_tx
+                            .send(Message::Text(
+                                json!({"t": "exit", "code": data.first().copied().unwrap_or(0)})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let _ = ws_tx.close().await;
+    });
+
+    // Wait for the client to close (or the reader to end).
+    loop {
+        tokio::select! {
+            res = &mut reader => { let _ = res; break; }
+            msg = ws_rx.next() => {
+                match msg {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    reader.abort();
+}
+
 // ---------------------------------------------------------------------------
 // Static UI + auth
 // ---------------------------------------------------------------------------
@@ -1074,6 +1758,21 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/saved", get(api_saved_list).post(api_saved_add))
         .route("/saved/remove", post(api_saved_remove))
         .route("/devices/{serial}/overview", get(api_overview))
+        .route("/devices/{serial}/stats", get(api_stats))
+        .route("/devices/{serial}/screenshot", get(api_screenshot))
+        .route("/devices/{serial}/screenshot/save", post(api_screenshot_save))
+        .route("/devices/{serial}/control", post(api_control))
+        .route("/devices/{serial}/files", get(api_files_list))
+        .route("/devices/{serial}/files/download", get(api_files_download))
+        .route(
+            "/devices/{serial}/files/upload",
+            post(api_files_upload).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/devices/{serial}/files/delete", post(api_files_delete))
+        .route("/devices/{serial}/files/mkdir", post(api_files_mkdir))
+        .route("/devices/{serial}/app/stop", post(api_app_stop))
+        .route("/devices/{serial}/app/clear", post(api_app_clear))
+        .route("/devices/{serial}/app/info", get(api_app_info))
         .route("/devices/{serial}/packages", get(api_packages))
         .route(
             "/devices/{serial}/install",
@@ -1084,7 +1783,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     // WebSocket routes live at the root so the web UI can reach them same-origin.
     let ws_routes = Router::new()
         .route("/ws", get(ws_events))
-        .route("/ws/shell", get(ws_shell));
+        .route("/ws/shell", get(ws_shell))
+        .route("/ws/logcat", get(ws_logcat));
 
     Router::new()
         .merge(ws_routes)

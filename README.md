@@ -33,6 +33,16 @@ Everything is localhost-only by default. No cloud, no accounts, no telemetry.
 - **ADB auto-setup** — if `adb` isn't found (override, `$ADB_PATH`, managed
   download, Android SDK, `PATH`), the core can download Google's platform-tools
   and start the adb server itself.
+- **Overview** — battery, storage, memory and network at a glance, device facts
+  (model, Fire OS / Android build, security patch, uptime) and quick actions:
+  Screenshot (view + save to Downloads), Wake, Sleep, Wireless ADB (`tcpip 5555`),
+  Restart, Recovery, Bootloader, Power off.
+- **Files** — browse the device filesystem, download files (sync `RECV`), upload
+  via drag & drop or picker, create folders, delete. Defaults to `/sdcard`.
+- **Logs** — live `logcat` stream with severity (E/W/I/D) and text filters,
+  pause, and clear.
+- **App actions** — per-app menu: App info (version, SDK, install dates, paths),
+  Force stop, Clear data, Uninstall.
 - **Saved devices** — keep named devices (e.g. TVs) with one-click Connect /
   Open / Remove. Stored per installation in `saved-devices.json` under the app
   data directory (`~/Library/Application Support/adb-manager/` on macOS,
@@ -145,6 +155,17 @@ logic — it calls `server::run_in_background()` and loads the same URL.
 | GET | `/api/saved` | List saved devices |
 | POST | `/api/saved` | `{ "name": "Living Room TV", "address": "192.168.1.50" }` (port defaults to 5555) |
 | POST | `/api/saved/remove` | `{ "address": "192.168.1.50:5555" }` |
+| GET | `/api/devices/{serial}/stats` | Battery, storage, memory, IP, uptime |
+| GET | `/api/devices/{serial}/screenshot` | PNG screenshot (`screencap -p`) |
+| POST | `/api/devices/{serial}/screenshot/save` | Saves a screenshot to `~/Downloads` |
+| POST | `/api/devices/{serial}/control` | `{ "action": "reboot\|recovery\|bootloader\|poweroff\|wake\|sleep\|tcpip" }` |
+| GET | `/api/devices/{serial}/files?path=/sdcard` | List a device folder |
+| GET | `/api/devices/{serial}/files/download?path=…` | Download a file |
+| POST | `/api/devices/{serial}/files/upload` | multipart: `path` (folder) + `file` |
+| POST | `/api/devices/{serial}/files/delete` · `/files/mkdir` | `{ "path": "…" }` |
+| GET | `/api/devices/{serial}/app/info?package=…` | App version, SDKs, install dates, paths |
+| POST | `/api/devices/{serial}/app/stop` · `/app/clear` | `{ "package": "…" }` |
+| WS | `/ws/logcat?serial=…` | Live `logcat` stream |
 
 ## Testing
 

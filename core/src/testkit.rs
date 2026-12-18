@@ -149,7 +149,7 @@ async fn handle_conn(
                 let (stdout, stderr, code) = fake_command(cmd);
                 write_okay(&mut wr).await?;
                 if !stdout.is_empty() {
-                    shell_packet(&mut wr, 1, stdout.as_bytes()).await?;
+                    shell_packet(&mut wr, 1, &stdout).await?;
                 }
                 if !stderr.is_empty() {
                     shell_packet(&mut wr, 2, stderr.as_bytes()).await?;
@@ -176,28 +176,54 @@ async fn handle_conn(
     }
 }
 
-fn fake_command(cmd: &str) -> (String, String, u8) {
+fn fake_command(cmd: &str) -> (Vec<u8>, String, u8) {
+    let text = |s: &str| (s.as_bytes().to_vec(), String::new(), 0);
     if cmd.starts_with("pm list packages") {
-        let out = if cmd.ends_with("-s") {
-            "package:/system/app/Settings/Settings.apk=com.android.settings\n".to_string()
+        if cmd.ends_with("-s") {
+            text("package:/system/app/Settings/Settings.apk=com.android.settings\n")
         } else {
-            "package:/data/app/~~a==/com.example.app-xyz==/base.apk=com.example.app\npackage:/data/app/~~b==/com.other-abc==/base.apk=com.other\n".to_string()
-        };
-        (out, String::new(), 0)
+            text("package:/data/app/~~a==/com.example.app-xyz==/base.apk=com.example.app\npackage:/data/app/~~b==/com.other-abc==/base.apk=com.other\n")
+        }
     } else if cmd.starts_with("pm uninstall") {
         if cmd.contains("com.system.locked") {
-            ("Failure [DELETE_FAILED_INTERNAL_ERROR]\n".to_string(), String::new(), 1)
+            (b"Failure [DELETE_FAILED_INTERNAL_ERROR]\n".to_vec(), String::new(), 1)
         } else {
-            ("Success\n".to_string(), String::new(), 0)
+            text("Success\n")
         }
     } else if cmd.starts_with("pm install") {
-        ("Performing Streamed Install\nSuccess\n".to_string(), String::new(), 0)
+        text("Performing Streamed Install\nSuccess\n")
     } else if cmd.contains("getprop") {
-        ("Google\nPixel 7\n14\n34\npanther\n".to_string(), String::new(), 0)
-    } else if cmd.starts_with("rm -f") {
-        (String::new(), String::new(), 0)
+        if cmd.contains("ro.build.display.id") {
+            text("Google\nPixel 7\n14\n34\npanther\nFAKE.1.2\n2024-05-01\n")
+        } else {
+            text("Google\nPixel 7\n14\n34\npanther\n")
+        }
+    } else if cmd.starts_with("rm ") {
+        text("")
+    } else if cmd.starts_with("mkdir ") || cmd.starts_with("am force-stop") {
+        text("")
+    } else if cmd.starts_with("pm clear") {
+        text("Success\n")
+    } else if cmd.starts_with("screencap -p") {
+        (b"\x89PNG\r\n\x1a\nFAKEPNGDATA".to_vec(), String::new(), 0)
+    } else if cmd.contains("@@BAT") {
+        text("@@BAT\nlevel: 80\nstatus: 2\ntemperature: 300\nAC powered: true\n@@DF\nFilesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/dm-6 1000000 600000 400000 60% /data\n@@MEM\nMemTotal: 2000000 kB\nMemFree: 500000 kB\nMemAvailable: 800000 kB\n@@IP\n2: wlan0: <BROADCAST>\n    inet 192.168.1.50/24 brd 192.168.1.255 scope global wlan0\n@@UP\n12345.67 100.00\n")
+    } else if cmd.contains("__ADB_OK__") {
+        if cmd.contains("/nope") {
+            text("__ADB_ERR__\n")
+        } else {
+            text("__ADB_OK__\nd\t0\tDownload\nf\t42\tnote.txt\n")
+        }
+    } else if cmd.starts_with("dumpsys package") {
+        if cmd.contains("com.example.app") {
+            text("    versionCode=42 minSdk=21 targetSdk=33\n    versionName=1.2.3\n    firstInstallTime=2024-01-02 03:04:05\n    lastUpdateTime=2024-02-03 04:05:06\n    dataDir=/data/user/0/com.example.app\n    codePath=/data/app/com.example.app/base.apk\n")
+        } else {
+            text("")
+        }
+    } else if cmd.starts_with("logcat") {
+        text("12-18 18:00:00.000  123  456 I FakeTag: hello logcat\n")
     } else {
-        (format!("ran: {cmd}\n"), String::new(), 0)
+        (format!("ran: {cmd}\n").into_bytes(), String::new(), 0)
     }
 }
 
@@ -261,6 +287,25 @@ async fn sync_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let id = &header[..4];
         let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
         match id {
+            b"RECV" => {
+                let mut path = vec![0u8; len];
+                rd.read_exact(&mut path).await?;
+                let path = String::from_utf8_lossy(&path).into_owned();
+                if path.ends_with("note.txt") {
+                    let data = b"hello from device\n";
+                    wr.write_all(b"DATA").await?;
+                    wr.write_all(&(data.len() as u32).to_le_bytes()).await?;
+                    wr.write_all(data).await?;
+                    wr.write_all(b"DONE").await?;
+                    wr.write_all(&0u32.to_le_bytes()).await?;
+                } else {
+                    let msg = b"No such file or directory";
+                    wr.write_all(b"FAIL").await?;
+                    wr.write_all(&(msg.len() as u32).to_le_bytes()).await?;
+                    wr.write_all(msg).await?;
+                }
+                return Ok(());
+            }
             b"SEND" => {
                 let mut spec = vec![0u8; len];
                 rd.read_exact(&mut spec).await?;

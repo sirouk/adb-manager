@@ -73,11 +73,25 @@
       <section id="device-view" class="device-view hidden">
         <header class="device-header" id="device-header"></header>
         <nav class="tabs" id="tabs" role="tablist">
-          <button role="tab" data-tab="apps" class="tab active">Apps</button>
+          <button role="tab" data-tab="overview" class="tab active">Overview</button>
+          <button role="tab" data-tab="apps" class="tab">Apps</button>
+          <button role="tab" data-tab="files" class="tab">Files</button>
+          <button role="tab" data-tab="logs" class="tab">Logs</button>
           <button role="tab" data-tab="shell" class="tab">Shell</button>
         </nav>
 
-        <section id="tab-apps" class="tab-panel">
+        <section id="tab-overview" class="tab-panel">
+          <div class="stats-grid" id="stats-grid"></div>
+          <div class="overview-cols">
+            <div class="card info-card" id="device-info-card"></div>
+            <div class="card actions-card">
+              <h2>Quick actions</h2>
+              <div class="action-grid" id="quick-actions"></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="tab-apps" class="tab-panel hidden">
           <div class="install-card card">
             <div class="install-drop" id="install-drop" tabindex="0" role="button" aria-label="Choose an APK to install">
               <input type="file" id="apk-input" accept=".apk,application/vnd.android.package-archive" hidden>
@@ -123,6 +137,42 @@
           </div>
         </section>
 
+        <section id="tab-files" class="tab-panel hidden">
+          <div class="files-card card" id="files-card">
+            <div class="files-bar">
+              <button id="files-up" class="icon-btn" title="Parent folder" aria-label="Parent folder">
+                <svg viewBox="0 0 20 20" width="15" height="15"><path d="M12 4l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <input id="files-path" class="path-input" spellcheck="false" autocomplete="off" aria-label="Device path">
+              <button id="files-go" class="btn ghost small">Go</button>
+              <button id="files-refresh" class="icon-btn" title="Reload folder" aria-label="Reload folder">
+                <svg viewBox="0 0 20 20" width="15" height="15"><path d="M16.3 8.2A6.5 6.5 0 1 0 16.5 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M16.8 4.4v4h-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <button id="files-mkdir" class="btn ghost small">New folder</button>
+              <button id="files-upload" class="btn primary small">Upload</button>
+              <input type="file" id="files-input" hidden multiple>
+            </div>
+            <div id="files-list" class="files-list"></div>
+          </div>
+        </section>
+
+        <section id="tab-logs" class="tab-panel hidden">
+          <div class="logs-toolbar card">
+            <div class="segmented" id="log-level">
+              <button data-level="all" class="seg active">All</button>
+              <button data-level="e" class="seg">E</button>
+              <button data-level="w" class="seg">W</button>
+              <button data-level="i" class="seg">I</button>
+              <button data-level="d" class="seg">D</button>
+            </div>
+            <div class="search"><input id="log-search" type="search" placeholder="Filter logs" autocomplete="off" spellcheck="false"></div>
+            <button id="log-pause" class="btn ghost small">Pause</button>
+            <button id="log-clear" class="btn ghost small">Clear</button>
+            <span class="log-status" id="log-status"></span>
+          </div>
+          <div id="log-view" class="log-view"></div>
+        </section>
+
         <section id="tab-shell" class="tab-panel hidden">
           <div class="shell-toolbar">
             <div class="shell-meta">
@@ -142,6 +192,7 @@
   </div>
 
   <div id="modal-root"></div>
+  <div id="dialog-root"></div>
   <div id="toasts" class="toasts"></div>
 
   <script src="/vendor/xterm.js"></script>

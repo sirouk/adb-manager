@@ -60,8 +60,14 @@
     adb: { ready: false, path: null, version: null, server: false, downloading: false, error: null },
     devices: [],
     selected: null,
-    tab: 'apps',
+    tab: 'overview',
     overview: null,
+    stats: null,
+    statsLoading: false,
+    files: { path: '/sdcard', entries: [], loading: false, error: null },
+    logs: { ws: null, serial: null, lines: [], pending: '', paused: false, level: 'all', search: '', status: 'idle', count: 0 },
+    modalData: null,
+    appMenu: null,
     packages: { kind: 'user', items: [], loading: false, error: null, confirm: null, busy: null },
     apk: null,
     job: null,
@@ -190,10 +196,15 @@
     if (S.selected === serial) return;
     S.selected = serial;
     S.overview = null;
+    S.stats = null;
+    S.statsLoading = false;
+    S.files = { path: '/sdcard', entries: [], loading: false, error: null };
+    closeLogcat();
     S.packages = { kind: S.packages.kind, items: [], loading: false, error: null, confirm: null, busy: null };
     S.apk = null;
     S.job = null;
     S.uploading = false;
+    closePopover();
     disposeTerminal();
     closeShell();
     renderDeviceList();
@@ -207,6 +218,10 @@
           fitTerminal();
           connectShell();
         });
+      } else if (S.tab === 'logs') {
+        startLogcat();
+      } else if (S.tab === 'files') {
+        loadFiles(S.files.path);
       }
     }
   }
@@ -216,6 +231,7 @@
     if (!dev || dev.state !== 'device') return;
     loadOverview();
     loadPackages();
+    loadStats();
   }
 
   async function loadOverview() {
@@ -243,6 +259,9 @@
     setTabUI();
     renderInstall();
     renderPackages();
+    renderOverview();
+    renderFiles();
+    renderLogToolbar();
     renderShellMeta();
   }
 
@@ -280,19 +299,30 @@
     if (S.tab === tab) return;
     S.tab = tab;
     setTabUI();
+    if (tab !== 'logs') closeLogcat();
     if (tab === 'shell') {
       requestAnimationFrame(() => {
         ensureTerminal();
         fitTerminal();
         if (!S.shell.ws || S.shell.serial !== S.selected) connectShell();
       });
+    } else if (tab === 'logs') {
+      startLogcat();
+    } else if (tab === 'files') {
+      loadFiles(S.files.path || '/sdcard');
+    } else if (tab === 'overview') {
+      if (!S.stats && !S.statsLoading) loadStats();
     }
   }
 
+  const TAB_PANELS = ['overview', 'apps', 'files', 'logs', 'shell'];
+
   function setTabUI() {
     $$('#tabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === S.tab));
-    $('#tab-apps').classList.toggle('hidden', S.tab !== 'apps');
-    $('#tab-shell').classList.toggle('hidden', S.tab !== 'shell');
+    for (const name of TAB_PANELS) {
+      const el = $('#tab-' + name);
+      if (el) el.classList.toggle('hidden', S.tab !== name);
+    }
   }
 
   // ---------------------------------------------------------------- ADB status + empty state
@@ -438,7 +468,8 @@
           <button class="btn tiny danger" data-confirm="${esc(pkg)}" ${busy ? 'disabled' : ''}>${busy ? 'Removing…' : label}</button>
           <button class="btn tiny ghost" data-cancel>Cancel</button>`;
       } else {
-        actions = `<button class="btn tiny danger" data-uninstall="${esc(pkg)}">${isSystem ? 'Remove for user 0' : 'Uninstall'}</button>`;
+        actions = `<button class="btn tiny danger" data-uninstall="${esc(pkg)}">${isSystem ? 'Remove for user 0' : 'Uninstall'}</button>
+          <button class="icon-btn" data-app-menu="${esc(pkg)}" title="More actions" aria-label="More actions">⋯</button>`;
       }
       return `
         <div class="pkg-row">
@@ -744,6 +775,598 @@
       if (S.shell.ws === ws) {
         S.shell.ws = null;
         if (S.shell.status !== 'closed') setShellStatus('closed');
+      }
+    };
+    ws.onerror = () => {};
+  }
+
+  // ---------------------------------------------------------------- overview / stats
+  async function loadStats() {
+    const serial = S.selected;
+    if (!serial) return;
+    const dev = getDevice(serial);
+    if (!dev || dev.state !== 'device') {
+      S.stats = null;
+      S.statsLoading = false;
+      renderOverview();
+      return;
+    }
+    if (S.statsLoading) return;
+    S.statsLoading = true;
+    renderOverview();
+    const r = await api(`/api/devices/${encodeURIComponent(serial)}/stats`);
+    if (S.selected !== serial) return;
+    S.statsLoading = false;
+    S.stats = r.ok ? r : { error: r.error || 'Could not read device stats' };
+    renderOverview();
+  }
+
+  function fmtDuration(seconds) {
+    if (!Number.isFinite(seconds)) return null;
+    const s = Math.floor(seconds);
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h`;
+    if (h > 0) return `${h}h ${m}m`;
+    return `${m}m`;
+  }
+
+  const ICON = {
+    screenshot: '<svg viewBox="0 0 24 24" width="18" height="18"><rect x="3" y="6.5" width="18" height="13" rx="3" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="12" cy="13" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8.5 6.5l1.3-2h4.4l1.3 2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>',
+    sun: '<svg viewBox="0 0 24 24" width="18" height="18"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.5 1.5M17.2 17.2l1.5 1.5M18.7 5.3l-1.5 1.5M6.8 17.2l-1.5 1.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
+    moon: '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M20 14.5A8.2 8.2 0 0 1 9.5 4a8.2 8.2 0 1 0 10.5 10.5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>',
+    wifi: '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M3 9.5a13 13 0 0 1 18 0M6.5 13a8 8 0 0 1 11 0M10 16.4a3.2 3.2 0 0 1 4 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="19.3" r="1.2" fill="currentColor"/></svg>',
+    restart: '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M19.7 4.5v4.2h-4.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    recovery: '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 3l7.5 3v5.5c0 4.6-3.1 8.2-7.5 9.5-4.4-1.3-7.5-4.9-7.5-9.5V6L12 3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M9.3 12l2 2 3.5-3.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    bootloader: '<svg viewBox="0 0 24 24" width="18" height="18"><rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9.5 3v3.5M14.5 3v3.5M9.5 17.5V21M14.5 17.5V21M3 9.5h3.5M3 14.5h3.5M17.5 9.5H21M17.5 14.5H21" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
+    power: '<svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 3.5v8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M6.8 6.8a8 8 0 1 0 10.4 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>',
+    battery: '<svg viewBox="0 0 24 24" width="17" height="17"><rect x="2.5" y="7.5" width="16" height="9" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M21 10.5v3" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>',
+    storage: '<svg viewBox="0 0 24 24" width="17" height="17"><ellipse cx="12" cy="6" rx="7.5" ry="3" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M4.5 6v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3V6M4.5 12v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-6" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>',
+    memory: '<svg viewBox="0 0 24 24" width="17" height="17"><rect x="5" y="7" width="14" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9 7V4.5M12 7V4.5M15 7V4.5M9 19.5V17M12 19.5V17M15 19.5V17" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
+    network: '<svg viewBox="0 0 24 24" width="17" height="17"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3.5 12h17M12 3c2.6 2.4 4 5.5 4 9s-1.4 6.6-4 9c-2.6-2.4-4-5.5-4-9s1.4-6.6 4-9z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>',
+    folder: '<svg viewBox="0 0 24 24" width="20" height="20"><path d="M3.5 7a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>',
+    file: '<svg viewBox="0 0 24 24" width="19" height="19"><path d="M6.5 3h7l4.5 4.5V20a1.2 1.2 0 0 1-1.2 1.2H6.5A1.2 1.2 0 0 1 5.3 20V4.2A1.2 1.2 0 0 1 6.5 3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M13.5 3v4.5H18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>',
+    download: '<svg viewBox="0 0 24 24" width="16" height="16"><path d="M12 4v11m0 0l-4-4m4 4l4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 19h15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" width="16" height="16"><path d="M4.5 7h15M9.5 7V4.8h5V7M6.5 7l.8 12.2a1.2 1.2 0 0 0 1.2 1.1h7a1.2 1.2 0 0 0 1.2-1.1L17.5 7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  };
+
+  function statCard({ label, icon, value, unit, sub, meter, meterClass, iconClass }) {
+    return `<div class="stat-card card">
+      <div class="stat-top"><span class="stat-label">${esc(label)}</span><span class="stat-icon ${iconClass || ''}">${icon}</span></div>
+      <div class="stat-value">${value}${unit ? `<small>${esc(unit)}</small>` : ''}</div>
+      <div class="stat-sub">${esc(sub || '')}</div>
+      ${meter != null ? `<div class="meter ${meterClass || ''}"><i style="width:${Math.max(0, Math.min(100, meter)).toFixed(1)}%"></i></div>` : ''}
+    </div>`;
+  }
+
+  function renderOverview() {
+    const grid = $('#stats-grid');
+    if (!grid) return;
+    const dev = getDevice(S.selected);
+    const st = S.stats;
+    const online = dev && dev.state === 'device';
+    if (!online) {
+      grid.innerHTML = statCard({ label: 'Battery', icon: ICON.battery, value: '—', sub: 'Device offline' })
+        + statCard({ label: 'Storage', icon: ICON.storage, value: '—', sub: '' })
+        + statCard({ label: 'Memory', icon: ICON.memory, value: '—', sub: '' })
+        + statCard({ label: 'Network', icon: ICON.network, value: '—', sub: '' });
+      $('#device-info-card').innerHTML = '';
+      $('#quick-actions').innerHTML = '';
+      return;
+    }
+    if (st && st.error) {
+      grid.innerHTML = `<div class="packages-state error" style="grid-column:1/-1">${esc(st.error)} <button class="btn tiny" data-stats-reload>Retry</button></div>`;
+    } else if (!st) {
+      grid.innerHTML = statCard({ label: 'Battery', icon: ICON.battery, value: '…', sub: 'Reading device' })
+        + statCard({ label: 'Storage', icon: ICON.storage, value: '…', sub: '' })
+        + statCard({ label: 'Memory', icon: ICON.memory, value: '…', sub: '' })
+        + statCard({ label: 'Network', icon: ICON.network, value: '…', sub: '' });
+    } else {
+      const bat = st.battery || {};
+      const bLevel = Number.isFinite(bat.level) ? bat.level : null;
+      const bSub = [bat.charging ? 'Charging' : 'On battery'];
+      if (Number.isFinite(bat.temperature)) bSub.push(`${bat.temperature.toFixed(1)} °C`);
+      const batCard = statCard({
+        label: 'Battery', icon: ICON.battery,
+        value: bLevel != null ? `${bLevel}` : '—', unit: bLevel != null ? '%' : '',
+        sub: bLevel != null ? bSub.join(' · ') : 'No battery info',
+        meter: bLevel, meterClass: bLevel != null && bLevel <= 15 ? 'hot' : '',
+        iconClass: bat.charging ? 'good' : (bLevel != null && bLevel <= 15 ? 'warn' : ''),
+      });
+      const storage = st.storage;
+      const stoCard = storage && storage.total ? (() => {
+        const pct = storage.total ? (storage.used / storage.total) * 100 : 0;
+        return statCard({
+          label: 'Storage', icon: ICON.storage,
+          value: fmtBytes(storage.used), unit: `of ${fmtBytes(storage.total)}`,
+          sub: `${pct.toFixed(0)}% used · ${fmtBytes(storage.free)} free`,
+          meter: pct, meterClass: pct > 90 ? 'hot' : pct > 75 ? 'warn' : '',
+        });
+      })() : statCard({ label: 'Storage', icon: ICON.storage, value: '—', sub: 'Unavailable' });
+      const mem = st.memory;
+      const memCard = mem && mem.total ? (() => {
+        const avail = Number.isFinite(mem.available) ? mem.available : 0;
+        const used = Math.max(0, mem.total - avail);
+        const pct = mem.total ? (used / mem.total) * 100 : 0;
+        return statCard({
+          label: 'Memory', icon: ICON.memory,
+          value: fmtBytes(used), unit: `of ${fmtBytes(mem.total)}`,
+          sub: `${pct.toFixed(0)}% in use`,
+          meter: pct, meterClass: pct > 90 ? 'warn' : '',
+        });
+      })() : statCard({ label: 'Memory', icon: ICON.memory, value: '—', sub: 'Unavailable' });
+      const netCard = st.ip
+        ? statCard({ label: 'Network', icon: ICON.network, value: esc(st.ip), unit: '', sub: dev.connection === 'network' ? 'Wi‑Fi · ADB 5555' : 'Wi‑Fi network', iconClass: 'good' })
+        : statCard({ label: 'Network', icon: ICON.network, value: dev.connection === 'usb' ? 'USB' : '—', sub: dev.connection === 'usb' ? 'Connected over cable' : 'No Wi‑Fi address' });
+      grid.innerHTML = batCard + stoCard + memCard + netCard;
+    }
+
+    // Device info
+    const ov = S.overview || {};
+    const row = (k, v) => (v ? `<div class="kv"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>` : '');
+    const uptime = st && Number.isFinite(st.uptime) ? fmtDuration(st.uptime) : null;
+    $('#device-info-card').innerHTML = `<h2>Device</h2><div class="kv-list">
+      ${row('Model', ov.model || (dev.model ? dev.model.replace(/_/g, ' ') : null))}
+      ${row('Manufacturer', ov.manufacturer)}
+      ${row('Codename', ov.codename)}
+      ${row('Android', ov.android ? `${ov.android} (SDK ${ov.sdk || '?'})` : null)}
+      ${row('Build', ov.build)}
+      ${row('Security patch', ov.security_patch)}
+      ${row('Serial', dev.serial)}
+      ${row('Connection', dev.connection === 'network' ? 'Wi‑Fi' : dev.connection === 'usb' ? 'USB' : dev.connection)}
+      ${row('Uptime', uptime)}
+    </div>`;
+
+    // Quick actions
+    const actions = [
+      { id: 'screenshot', label: 'Screenshot', icon: ICON.screenshot, accent: true },
+      { id: 'tcpip', label: 'Wireless ADB', icon: ICON.wifi },
+      { id: 'wake', label: 'Wake', icon: ICON.sun },
+      { id: 'sleep', label: 'Sleep', icon: ICON.moon },
+      { id: 'reboot', label: 'Restart', icon: ICON.restart, confirm: 'Restart the device?' },
+      { id: 'recovery', label: 'Recovery', icon: ICON.recovery, confirm: 'Reboot into recovery mode?' },
+      { id: 'bootloader', label: 'Bootloader', icon: ICON.bootloader, confirm: 'Reboot into the bootloader?' },
+      { id: 'poweroff', label: 'Power off', icon: ICON.power, danger: true, confirm: 'Power the device off?' },
+    ];
+    $('#quick-actions').innerHTML = actions.map((a) => `
+      <button class="action-btn ${a.accent ? 'accent' : ''} ${a.danger ? 'danger' : ''}" data-action="${a.id}" ${a.confirm ? `data-confirm="${esc(a.confirm)}"` : ''}>
+        <span class="a-icon">${a.icon}</span><span>${esc(a.label)}</span>
+      </button>`).join('');
+  }
+
+  async function doControl(action) {
+    const serial = S.selected;
+    if (!serial) return;
+    const r = await api(`/api/devices/${encodeURIComponent(serial)}/control`, { method: 'POST', body: JSON.stringify({ action }) });
+    if (r.ok) {
+      toast(r.message || 'Done', 'ok');
+      if (action === 'tcpip') loadStats();
+    } else {
+      toast(r.error || 'Action failed', 'err');
+    }
+  }
+
+  // ---------------------------------------------------------------- dialogs
+  function openDialog({ title, content, wide = false, onClose = null }) {
+    closeDialog();
+    const root = $('#dialog-root');
+    root.innerHTML = `<div class="modal-backdrop" data-dialog-backdrop>
+      <div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true">
+        <div class="modal-head"><h3>${esc(title)}</h3><button class="icon-btn" data-dialog-close aria-label="Close">✕</button></div>
+        <div class="modal-body">${content}</div>
+      </div></div>`;
+    const body = root.querySelector('.modal-body');
+    S.dialogOnClose = onClose;
+    root.querySelector('[data-dialog-close]').addEventListener('click', closeDialog);
+    root.querySelector('[data-dialog-backdrop]').addEventListener('click', (e) => {
+      if (e.target.matches('[data-dialog-backdrop]')) closeDialog();
+    });
+    return { body };
+  }
+
+  function closeDialog() {
+    const root = $('#dialog-root');
+    if (root) root.innerHTML = '';
+    const cb = S.dialogOnClose;
+    S.dialogOnClose = null;
+    if (cb) cb();
+  }
+
+  function confirmDialog({ title, message, confirmLabel = 'Confirm', danger = false, onConfirm }) {
+    const { body } = openDialog({
+      title,
+      content: `<div class="modal-note">${esc(message)}</div>
+        <div class="modal-actions"><button class="btn ghost" data-cancel>Cancel</button>
+        <button class="btn ${danger ? 'danger' : 'primary'}" data-ok>${esc(confirmLabel)}</button></div>`,
+    });
+    body.querySelector('[data-cancel]').addEventListener('click', closeDialog);
+    body.querySelector('[data-ok]').addEventListener('click', async () => {
+      closeDialog();
+      await onConfirm();
+    });
+  }
+
+  function promptDialog({ title, label, placeholder, confirmLabel, onOk }) {
+    const { body } = openDialog({
+      title,
+      content: `<div class="field"><label>${esc(label)}</label><input id="dialog-input" placeholder="${esc(placeholder || '')}" autocomplete="off" spellcheck="false"></div>
+        <div class="modal-actions"><button class="btn ghost" data-cancel>Cancel</button>
+        <button class="btn primary" data-ok>${esc(confirmLabel)}</button></div>`,
+    });
+    const input = body.querySelector('#dialog-input');
+    const submit = async () => {
+      const value = input.value.trim();
+      if (!value) { input.focus(); return; }
+      closeDialog();
+      await onOk(value);
+    };
+    body.querySelector('[data-cancel]').addEventListener('click', closeDialog);
+    body.querySelector('[data-ok]').addEventListener('click', submit);
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+    input.focus();
+  }
+
+  // ---------------------------------------------------------------- screenshot
+  async function openScreenshot() {
+    const serial = S.selected;
+    if (!serial) return;
+    const dev = getDevice(serial);
+    if (!dev || dev.state !== 'device') { toast('Device is not online', 'err'); return; }
+    let objectUrl = null;
+    const { body } = openDialog({
+      title: 'Screenshot',
+      wide: true,
+      content: `<div class="shot-wrap"><div class="shot-loading"><span class="spinner"></span>Capturing screen…</div></div>
+        <div class="modal-actions shot-footer"></div>`,
+      onClose: () => { if (objectUrl) URL.revokeObjectURL(objectUrl); },
+    });
+    try {
+      const res = await fetch(`/api/devices/${encodeURIComponent(serial)}/screenshot`, { headers: authHeaders() });
+      const wrap = body.querySelector('.shot-wrap');
+      if (!wrap) return;
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try { const j = await res.json(); msg = j.error || msg; } catch {}
+        wrap.innerHTML = `<div class="shot-loading">${esc(msg)}</div>`;
+        return;
+      }
+      const blob = await res.blob();
+      objectUrl = URL.createObjectURL(blob);
+      wrap.innerHTML = `<img alt="Device screenshot" src="${objectUrl}">`;
+      const footer = body.querySelector('.shot-footer');
+      if (footer) {
+        footer.innerHTML = `<button class="btn ghost small" data-shot-again>Capture again</button>
+          <button class="btn primary small" data-shot-save>Save to Downloads</button>`;
+        footer.querySelector('[data-shot-save]').addEventListener('click', async (e) => {
+          e.currentTarget.disabled = true;
+          const r = await api(`/api/devices/${encodeURIComponent(serial)}/screenshot/save`, { method: 'POST' });
+          e.currentTarget.disabled = false;
+          if (r.ok) toast(`Saved to ${r.path}`, 'ok');
+          else toast(r.error || 'Could not save screenshot', 'err');
+        });
+        footer.querySelector('[data-shot-again]').addEventListener('click', () => {
+          closeDialog();
+          openScreenshot();
+        });
+      }
+    } catch (e) {
+      const wrap = body.querySelector('.shot-wrap');
+      if (wrap) wrap.innerHTML = `<div class="shot-loading">${esc(String((e && e.message) || e))}</div>`;
+    }
+  }
+
+  // ---------------------------------------------------------------- app extras
+  async function appAction(pkg, kind) {
+    const serial = S.selected;
+    if (!serial) return;
+    if (kind === 'stop') {
+      const r = await api(`/api/devices/${encodeURIComponent(serial)}/app/stop`, { method: 'POST', body: JSON.stringify({ package: pkg }) });
+      toast(r.ok ? `${pkg} stopped` : (r.error || 'Could not stop app'), r.ok ? 'ok' : 'err');
+    } else if (kind === 'clear') {
+      confirmDialog({
+        title: `Clear data for ${pkg}?`,
+        message: 'This erases the app’s settings and files on the device.',
+        confirmLabel: 'Clear data',
+        danger: true,
+        onConfirm: async () => {
+          const r = await api(`/api/devices/${encodeURIComponent(serial)}/app/clear`, { method: 'POST', body: JSON.stringify({ package: pkg }) });
+          if (r.ok) toast(`${pkg}: data cleared`, 'ok');
+          else toast(r.message || r.error || 'Could not clear data', 'err');
+        },
+      });
+    } else if (kind === 'info') {
+      const { body } = openDialog({ title: 'App info', content: `<div class="shot-loading"><span class="spinner"></span>Loading…</div>` });
+      const r = await api(`/api/devices/${encodeURIComponent(serial)}/app/info?package=${encodeURIComponent(pkg)}`);
+      if (!r.ok) {
+        body.innerHTML = `<div class="modal-note" style="color:#ff9c9c">${esc(r.error || 'Could not read app info')}</div>`;
+        return;
+      }
+      const row = (k, v) => (v ? `<div class="kv"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>` : '');
+      body.innerHTML = `<div class="kv-list">
+        ${row('Package', r.package)}
+        ${row('Version', r.version_name ? `${r.version_name} (${r.version_code || '?'})` : r.version_code)}
+        ${row('Target SDK', r.target_sdk)}
+        ${row('Min SDK', r.min_sdk)}
+        ${row('Installed', r.first_install)}
+        ${row('Updated', r.last_update)}
+        ${row('Data folder', r.data_dir)}
+        ${row('APK path', r.code_path)}
+      </div>`;
+    }
+  }
+
+  function openPopover(anchor, pkg) {
+    closePopover();
+    const el = document.createElement('div');
+    el.className = 'popover';
+    el.innerHTML = `
+      <button data-pop="info">App info</button>
+      <button data-pop="stop">Force stop</button>
+      <button data-pop="clear">Clear data</button>
+      <div class="pop-sep"></div>
+      <button data-pop="uninstall" class="danger">Uninstall</button>`;
+    document.body.appendChild(el);
+    const rect = anchor.getBoundingClientRect();
+    const w = el.offsetWidth;
+    const h = el.offsetHeight;
+    const left = Math.min(rect.right - w, window.innerWidth - w - 10);
+    let top = rect.bottom + 6;
+    if (top + h > window.innerHeight - 10) top = Math.max(10, rect.top - h - 6);
+    el.style.left = `${Math.max(10, left)}px`;
+    el.style.top = `${top}px`;
+    el.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-pop]');
+      if (!btn) return;
+      const kind = btn.dataset.pop;
+      closePopover();
+      if (kind === 'uninstall') {
+        S.packages.confirm = pkg;
+        renderPackages();
+      } else {
+        appAction(pkg, kind);
+      }
+    });
+    S.appMenu = { el, pkg };
+  }
+
+  function closePopover() {
+    if (S.appMenu && S.appMenu.el) S.appMenu.el.remove();
+    S.appMenu = null;
+  }
+
+  // ---------------------------------------------------------------- files
+  function normalizePath(p) {
+    let path = (p || '').trim();
+    if (!path.startsWith('/')) path = '/' + path;
+    path = path.replace(/\/+/g, '/');
+    if (path.length > 1) path = path.replace(/\/$/, '');
+    return path;
+  }
+
+  function joinPath(dir, name) {
+    return (dir === '/' ? '' : dir.replace(/\/$/, '')) + '/' + name;
+  }
+
+  async function loadFiles(path) {
+    const serial = S.selected;
+    if (!serial) return;
+    const target = normalizePath(path);
+    const dev = getDevice(serial);
+    if (!dev || dev.state !== 'device') {
+      S.files = { path: target, entries: [], loading: false, error: 'Device is not online' };
+      renderFiles();
+      return;
+    }
+    S.files = { path: target, entries: [], loading: true, error: null };
+    renderFiles();
+    const r = await api(`/api/devices/${encodeURIComponent(serial)}/files?path=${encodeURIComponent(target)}`);
+    if (S.selected !== serial) return;
+    if (r.ok) S.files = { path: normalizePath(r.path || target), entries: r.entries || [], loading: false, error: null };
+    else S.files = { path: target, entries: [], loading: false, error: r.error || 'Cannot read this folder' };
+    renderFiles();
+  }
+
+  function renderFiles() {
+    const pathInput = $('#files-path');
+    const list = $('#files-list');
+    if (!pathInput || !list) return;
+    if (document.activeElement !== pathInput) pathInput.value = S.files.path;
+    const dev = getDevice(S.selected);
+    if (!dev) { list.innerHTML = ''; return; }
+    if (S.files.loading) {
+      list.innerHTML = '<div class="files-state"><span class="spinner"></span>Reading folder…</div>';
+      return;
+    }
+    if (S.files.error) {
+      list.innerHTML = `<div class="files-state error">${esc(S.files.error)} <button class="btn tiny" data-files-retry>Retry</button></div>`;
+      return;
+    }
+    if (!S.files.entries.length) {
+      list.innerHTML = '<div class="files-state">This folder is empty. Drop files here to upload.</div>';
+      return;
+    }
+    list.innerHTML = S.files.entries.map((f) => `
+      <div class="file-row ${f.dir ? 'dir' : ''}" data-file="${esc(f.name)}" data-dir="${f.dir ? '1' : '0'}">
+        <span class="f-icon ${f.dir ? 'folder' : ''}">${f.dir ? ICON.folder : ICON.file}</span>
+        <span class="f-name" title="${esc(f.name)}">${esc(f.name)}</span>
+        <span class="f-size">${f.dir ? '' : (Number.isFinite(f.size) ? fmtBytes(f.size) : '')}</span>
+        <span class="f-actions">
+          ${f.dir ? '' : `<button class="icon-btn" data-file-download="${esc(f.name)}" title="Download" aria-label="Download">${ICON.download}</button>`}
+          <button class="icon-btn" data-file-delete="${esc(f.name)}" title="Delete" aria-label="Delete">${ICON.trash}</button>
+        </span>
+      </div>`).join('');
+  }
+
+  async function downloadFile(name) {
+    const serial = S.selected;
+    const remote = joinPath(S.files.path, name);
+    toast(`Downloading ${name}…`, '');
+    try {
+      const res = await fetch(`/api/devices/${encodeURIComponent(serial)}/files/download?path=${encodeURIComponent(remote)}`, { headers: authHeaders() });
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try { const j = await res.json(); msg = j.error || msg; } catch {}
+        toast(msg, 'err');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      toast(`Downloaded ${name}`, 'ok');
+    } catch (e) {
+      toast(String((e && e.message) || e), 'err');
+    }
+  }
+
+  async function uploadFiles(fileList) {
+    const serial = S.selected;
+    const files = [...fileList];
+    if (!serial || !files.length) return;
+    for (const file of files) {
+      const fd = new FormData();
+      fd.append('path', S.files.path);
+      fd.append('file', file, file.name);
+      const r = await api(`/api/devices/${encodeURIComponent(serial)}/files/upload`, { method: 'POST', body: fd });
+      if (r.ok) toast(`Uploaded ${file.name}`, 'ok');
+      else toast(`${file.name}: ${r.error || 'upload failed'}`, 'err');
+    }
+    loadFiles(S.files.path);
+  }
+
+  // ---------------------------------------------------------------- logcat
+  function parseLogLine(raw) {
+    let m = raw.match(/^(\d\d-\d\d\s+\d\d:\d\d:\d\d\.\d+)\s+(\d+)\s+(\d+)\s+([VDIWEFA])\s+(.*)$/);
+    if (m) return { ts: m[1], level: m[4], text: m[5] };
+    m = raw.match(/^(\d\d-\d\d\s+\d\d:\d\d:\d\d\.\d+)\s+([VDIWEFA])\/(.*)$/);
+    if (m) return { ts: m[1], level: m[2], text: m[3] };
+    return { ts: '', level: '', text: raw };
+  }
+
+  const LEVEL_RANK = { V: 0, D: 1, I: 2, W: 3, E: 4, F: 4, A: 4 };
+
+  function logMatches(line) {
+    const lv = S.logs.level;
+    if (lv !== 'all') {
+      const r = LEVEL_RANK[line.level];
+      if (r == null || r < LEVEL_RANK[lv.toUpperCase()]) return false;
+    }
+    if (S.logs.search && !line.text.toLowerCase().includes(S.logs.search)) return false;
+    return true;
+  }
+
+  function logLineEl(line) {
+    const div = document.createElement('div');
+    div.className = 'log-line' + (line.level ? ' ' + line.level : '');
+    div.innerHTML = (line.ts ? `<span class="ts">${esc(line.ts)}</span> ` : '')
+      + (line.level ? `<span class="lvl">${esc(line.level)}</span> ` : '')
+      + esc(line.text);
+    return div;
+  }
+
+  function renderLogToolbar() {
+    const status = $('#log-status');
+    if (!status) return;
+    const map = { idle: ['', 'idle'], connecting: ['busy', 'connecting…'], streaming: ['ok', 'streaming'], ended: ['', 'stopped'], error: ['bad', 'error'], offline: ['warn', 'device offline'] };
+    const [cls, label] = map[S.logs.status] || ['', S.logs.status];
+    status.innerHTML = `<span class="dot ${cls}"></span>${esc(label)}`;
+    const pause = $('#log-pause');
+    if (pause) pause.textContent = S.logs.paused ? 'Resume' : 'Pause';
+    $$('#log-level .seg').forEach((b) => b.classList.toggle('active', b.dataset.level === S.logs.level));
+  }
+
+  function renderLogView() {
+    const view = $('#log-view');
+    if (!view) return;
+    const frag = document.createDocumentFragment();
+    let shown = 0;
+    for (const line of S.logs.lines) {
+      if (!logMatches(line)) continue;
+      frag.appendChild(logLineEl(line));
+      shown++;
+    }
+    view.innerHTML = '';
+    if (!shown) {
+      view.innerHTML = '<div class="files-state">No log lines yet. Turn on logging or interact with the device.</div>';
+    } else {
+      view.appendChild(frag);
+      view.scrollTop = view.scrollHeight;
+    }
+  }
+
+  function appendLogLines(lines) {
+    const view = $('#log-view');
+    if (!view) return;
+    const filtered = lines.filter(logMatches);
+    if (!filtered.length) return;
+    const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
+    if (view.querySelector('.files-state')) view.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    for (const line of filtered) frag.appendChild(logLineEl(line));
+    view.appendChild(frag);
+    while (view.children.length > 3000) view.removeChild(view.firstChild);
+    if (atBottom) view.scrollTop = view.scrollHeight;
+  }
+
+  function setLogStatus(status) {
+    S.logs.status = status;
+    renderLogToolbar();
+  }
+
+  function closeLogcat() {
+    if (S.logs.ws) {
+      const ws = S.logs.ws;
+      S.logs.ws = null;
+      try { ws.close(); } catch {}
+    }
+    S.logs.serial = null;
+    S.logs.status = 'idle';
+    S.logs.lines = [];
+    S.logs.pending = '';
+    renderLogToolbar();
+  }
+
+  function startLogcat() {
+    if (!S.selected) return;
+    const dev = getDevice(S.selected);
+    if (!dev || dev.state !== 'device') { setLogStatus('offline'); return; }
+    if (S.logs.ws && S.logs.serial === S.selected) return;
+    closeLogcat();
+    const serial = S.selected;
+    S.logs.serial = serial;
+    setLogStatus('connecting');
+    const ws = new WebSocket(wsUrl(`/ws/logcat?serial=${encodeURIComponent(serial)}`));
+    ws.binaryType = 'arraybuffer';
+    S.logs.ws = ws;
+    S.logs.status = 'connecting';
+    ws.onopen = () => { if (S.logs.ws === ws) { S.logs.status = 'streaming'; renderLogToolbar(); } };
+    ws.onmessage = (ev) => {
+      if (S.logs.ws !== ws) return;
+      if (typeof ev.data === 'string') {
+        let m; try { m = JSON.parse(ev.data); } catch { return; }
+        if (m.t === 'exit') setLogStatus('ended');
+        else if (m.t === 'error') { setLogStatus('error'); toast(m.message || 'logcat failed', 'err'); }
+        return;
+      }
+      S.logs.pending += new TextDecoder().decode(new Uint8Array(ev.data));
+      const parts = S.logs.pending.split('\n');
+      S.logs.pending = parts.pop() || '';
+      if (!parts.length) return;
+      const newLines = parts.map((l) => parseLogLine(l.replace(/\r$/, '')));
+      S.logs.lines.push(...newLines);
+      if (S.logs.lines.length > 6000) S.logs.lines.splice(0, S.logs.lines.length - 6000);
+      if (!S.logs.paused) appendLogLines(newLines);
+    };
+    ws.onclose = () => {
+      if (S.logs.ws === ws) {
+        S.logs.ws = null;
+        if (S.logs.status === 'streaming' || S.logs.status === 'connecting') setLogStatus('ended');
       }
     };
     ws.onerror = () => {};
@@ -1106,6 +1729,8 @@
     $('#pkg-refresh').addEventListener('click', loadPackages);
     $('#packages-list').addEventListener('click', (e) => {
       if (e.target.closest('[data-pkg-reload]')) { loadPackages(); return; }
+      const menu = e.target.closest('[data-app-menu]');
+      if (menu) { openPopover(menu, menu.dataset.appMenu); return; }
       const un = e.target.closest('[data-uninstall]');
       if (un) { S.packages.confirm = un.dataset.uninstall; renderPackages(); return; }
       const con = e.target.closest('[data-confirm]');
@@ -1190,6 +1815,128 @@
       if (e.target.id === 'pair-addr' || e.target.id === 'pair-code') { e.preventDefault(); doPair(); }
     });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.modal) closeModal(); });
+
+    // Overview quick actions & stats retry
+    $('#quick-actions').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-action]');
+      if (!btn) return;
+      const action = btn.dataset.action;
+      if (action === 'screenshot') { openScreenshot(); return; }
+      if (btn.dataset.confirm) {
+        confirmDialog({
+          title: btn.dataset.confirm,
+          message: action === 'poweroff' ? 'The device will shut down completely.' : 'The device will reboot.',
+          confirmLabel: btn.dataset.action === 'poweroff' ? 'Power off' : 'Continue',
+          danger: action === 'poweroff',
+          onConfirm: () => doControl(action),
+        });
+      } else {
+        doControl(action);
+      }
+    });
+    $('#stats-grid').addEventListener('click', (e) => {
+      if (e.target.closest('[data-stats-reload]')) loadStats();
+    });
+
+    // Files
+    $('#files-up').addEventListener('click', () => {
+      const p = S.files.path;
+      if (p && p !== '/') loadFiles(p.replace(/\/[^/]+\/?$/, '') || '/');
+    });
+    $('#files-go').addEventListener('click', () => loadFiles($('#files-path').value));
+    $('#files-path').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); loadFiles(e.target.value); } });
+    $('#files-refresh').addEventListener('click', () => loadFiles(S.files.path));
+    $('#files-upload').addEventListener('click', () => $('#files-input').click());
+    $('#files-input').addEventListener('change', (e) => {
+      if (e.target.files && e.target.files.length) uploadFiles(e.target.files);
+      e.target.value = '';
+    });
+    $('#files-mkdir').addEventListener('click', () => {
+      if (!S.selected) return;
+      promptDialog({
+        title: 'New folder',
+        label: `Folder name in ${S.files.path}`,
+        placeholder: 'folder name',
+        confirmLabel: 'Create',
+        onOk: async (name) => {
+          const serial = S.selected;
+          const target = joinPath(S.files.path, name);
+          const r = await api(`/api/devices/${encodeURIComponent(serial)}/files/mkdir`, { method: 'POST', body: JSON.stringify({ path: target }) });
+          if (r.ok) { toast('Folder created', 'ok'); loadFiles(S.files.path); }
+          else toast(r.error || 'Could not create folder', 'err');
+        },
+      });
+    });
+    $('#files-list').addEventListener('click', (e) => {
+      if (e.target.closest('[data-files-retry]')) { loadFiles(S.files.path); return; }
+      const dl = e.target.closest('[data-file-download]');
+      if (dl) { e.stopPropagation(); downloadFile(dl.dataset.fileDownload); return; }
+      const del = e.target.closest('[data-file-delete]');
+      if (del) {
+        e.stopPropagation();
+        const name = del.dataset.fileDelete;
+        const remote = joinPath(S.files.path, name);
+        confirmDialog({
+          title: `Delete ${name}?`,
+          message: `This permanently removes ${remote} from the device.`,
+          confirmLabel: 'Delete',
+          danger: true,
+          onConfirm: async () => {
+            const serial = S.selected;
+            const r = await api(`/api/devices/${encodeURIComponent(serial)}/files/delete`, { method: 'POST', body: JSON.stringify({ path: remote }) });
+            if (r.ok) { toast('Deleted', 'ok'); loadFiles(S.files.path); }
+            else toast(r.error || 'Delete failed', 'err');
+          },
+        });
+        return;
+      }
+      const row = e.target.closest('.file-row');
+      if (row && row.dataset.dir === '1') loadFiles(joinPath(S.files.path, row.dataset.file));
+    });
+    const filesCard = $('#files-card');
+    filesCard.addEventListener('dragover', (e) => { e.preventDefault(); filesCard.classList.add('dragover'); });
+    filesCard.addEventListener('dragleave', (e) => { if (!filesCard.contains(e.relatedTarget)) filesCard.classList.remove('dragover'); });
+    filesCard.addEventListener('drop', (e) => {
+      e.preventDefault();
+      filesCard.classList.remove('dragover');
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files);
+    });
+
+    // Logs
+    $('#log-level').addEventListener('click', (e) => {
+      const seg = e.target.closest('[data-level]');
+      if (!seg) return;
+      S.logs.level = seg.dataset.level;
+      renderLogToolbar();
+      renderLogView();
+    });
+    $('#log-search').addEventListener('input', (e) => {
+      S.logs.search = e.target.value.trim().toLowerCase();
+      renderLogView();
+    });
+    $('#log-pause').addEventListener('click', () => {
+      S.logs.paused = !S.logs.paused;
+      renderLogToolbar();
+      if (!S.logs.paused) renderLogView();
+    });
+    $('#log-clear').addEventListener('click', () => {
+      S.logs.lines = [];
+      S.logs.pending = '';
+      renderLogView();
+    });
+
+    // dialog keyboard + popover dismissal
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if ($('#dialog-root').innerHTML) { closeDialog(); return; }
+      if (S.appMenu) closePopover();
+    });
+    document.addEventListener('click', (e) => {
+      if (!S.appMenu) return;
+      if (S.appMenu.el.contains(e.target)) return;
+      if (e.target.closest && e.target.closest('[data-app-menu]')) return;
+      closePopover();
+    });
 
     window.addEventListener('resize', () => { if (S.tab === 'shell') fitTerminal(); });
     if (window.ResizeObserver) {
