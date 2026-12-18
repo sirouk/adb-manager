@@ -40,6 +40,21 @@
       </div>
       <div id="device-list" class="device-list"></div>
 
+      <div class="sidebar-label">
+        <span>Saved devices</span>
+        <button id="saved-add-toggle" class="icon-btn" title="Add saved device" aria-label="Add saved device">
+          <svg viewBox="0 0 20 20" width="14" height="14"><path d="M10 3v14M3 10h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div id="saved-add-form" class="saved-form hidden">
+        <input id="saved-name" placeholder="Name (e.g. Living Room TV)" autocomplete="off" spellcheck="false">
+        <div class="saved-form-row">
+          <input id="saved-addr" placeholder="192.168.1.50" autocomplete="off" spellcheck="false">
+          <button id="saved-add-btn" class="btn tiny primary">Add</button>
+        </div>
+      </div>
+      <div id="saved-list" class="device-list saved-list"></div>
+
       <div class="sidebar-actions">
         <button id="open-connect" class="btn ghost wide">
           <svg viewBox="0 0 20 20" width="15" height="15"><path d="M10 3v14M3 10h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>

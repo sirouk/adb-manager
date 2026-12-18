@@ -3,6 +3,7 @@
 use crate::adb::{self, AdbManager};
 use crate::error::{AdbError, Result as AdbResult};
 use crate::protocol::{self, CommandOutput, Device};
+use crate::saved;
 use axum::{
     extract::{
         multipart::Multipart,
@@ -63,6 +64,7 @@ impl AppState {
         json!({
             "devices": self.devices.read().await.clone(),
             "adb": self.adb_status.read().await.clone(),
+            "saved": saved::load().unwrap_or_default(),
         })
     }
 }
@@ -398,6 +400,53 @@ async fn api_pair(Json(body): Json<PairRequest>) -> Response {
             ok_json(json!({"ok": ok, "message": message}))
         }
         Err(e) => adb_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DiscoverQuery {
+    timeout: Option<u64>,
+}
+
+/// mDNS discovery of wireless-debugging endpoints on the local network.
+async fn api_discover(Query(q): Query<DiscoverQuery>) -> Response {
+    match crate::discover::discover(q.timeout.unwrap_or(2500)).await {
+        Ok(found) => ok_json(json!({"ok": true, "devices": found})),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_saved_list() -> Response {
+    match saved::load() {
+        Ok(list) => ok_json(json!({"ok": true, "saved": list})),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SavedRequest {
+    #[serde(default)]
+    name: String,
+    address: String,
+}
+
+async fn api_saved_add(State(state): State<Arc<AppState>>, Json(body): Json<SavedRequest>) -> Response {
+    match saved::add(&body.name, &body.address) {
+        Ok(list) => {
+            state.emit(json!({"type": "saved", "saved": list}));
+            ok_json(json!({"ok": true, "saved": list}))
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn api_saved_remove(State(state): State<Arc<AppState>>, Json(body): Json<SavedRequest>) -> Response {
+    match saved::remove(&body.address) {
+        Ok(list) => {
+            state.emit(json!({"type": "saved", "saved": list}));
+            ok_json(json!({"ok": true, "saved": list}))
+        }
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -1021,6 +1070,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/devices/connect", post(api_connect))
         .route("/devices/disconnect", post(api_disconnect))
         .route("/devices/pair", post(api_pair))
+        .route("/discover", get(api_discover))
+        .route("/saved", get(api_saved_list).post(api_saved_add))
+        .route("/saved/remove", post(api_saved_remove))
         .route("/devices/{serial}/overview", get(api_overview))
         .route("/devices/{serial}/packages", get(api_packages))
         .route(

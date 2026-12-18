@@ -69,6 +69,8 @@
     modal: null,
     connTab: 'connect',
     connResult: null,
+    saved: [],
+    disco: { loading: false, items: [], error: null },
     eventsWs: null,
     shell: { ws: null, term: null, fit: null, serial: null, status: 'idle', size: null },
   };
@@ -112,13 +114,20 @@
         case 'snapshot':
           S.devices = msg.devices || [];
           S.adb = msg.adb || S.adb;
+          if (Array.isArray(msg.saved)) S.saved = msg.saved;
           onDevicesChanged();
           renderAdbStatus();
+          renderSaved();
           break;
         case 'devices':
           S.devices = msg.devices || [];
           onDevicesChanged();
           if (S.modal === 'connect') updateWifiList();
+          renderSaved();
+          break;
+        case 'saved':
+          S.saved = msg.saved || [];
+          renderSaved();
           break;
         case 'adb':
           S.adb = msg.adb || S.adb;
@@ -743,7 +752,9 @@
   function openModal() {
     S.modal = 'connect';
     S.connResult = null;
+    S.disco = { loading: false, items: [], error: null };
     renderModal();
+    scanNetwork();
   }
 
   function closeModal() {
@@ -787,7 +798,12 @@
         </div>
         <div class="modal-note">The device must already listen on TCP/IP: run <code>adb tcpip 5555</code> over USB once, or use Android 11+ Wireless debugging (pair first, then enter the IP and port shown under “Wireless debugging”).</div>
         ${resultHtml}
-        <div class="field"><label>Wireless devices</label><div class="wifi-list" id="wifi-list"></div></div>`;
+        <div class="field"><label>Saved devices</label><div class="wifi-list" id="saved-modal-list"></div></div>
+        <div class="field">
+          <div class="field-head"><label>Devices on your network</label><button class="btn tiny ghost" id="disco-scan">Scan</button></div>
+          <div class="wifi-list" id="disco-list"></div>
+        </div>
+        <div class="field"><label>Connected wireless devices</label><div class="wifi-list" id="wifi-list"></div></div>`;
     } else {
       panel.innerHTML = `
         <div class="field">
@@ -806,6 +822,50 @@
     }
     showConnResult();
     updateWifiList();
+    renderDiscoList();
+    renderSavedModal();
+  }
+
+  async function scanNetwork() {
+    S.disco = { loading: true, items: [], error: null };
+    renderDiscoList();
+    const r = await api('/api/discover?timeout=2000');
+    if (r.ok) S.disco = { loading: false, items: r.devices || [], error: null };
+    else S.disco = { loading: false, items: [], error: r.error || 'Discovery failed' };
+    renderDiscoList();
+  }
+
+  function renderDiscoList() {
+    const list = $('#disco-list');
+    if (!list) return;
+    const d = S.disco;
+    if (d.loading) {
+      list.innerHTML = '<div class="modal-note"><span class="spinner" style="display:inline-block;vertical-align:middle;margin-right:6px"></span>Looking for devices with wireless debugging…</div>';
+      return;
+    }
+    if (d.error) {
+      list.innerHTML = `<div class="modal-note" style="color:#ff9c9c">${esc(d.error)}</div>`;
+      return;
+    }
+    if (!d.items.length) {
+      list.innerHTML = '<div class="modal-note">No wireless-debugging devices found. Make sure Wireless debugging is on and the phone is on the same Wi-Fi. If macOS asked, allow ADB Manager to find devices on your local network.</div>';
+      return;
+    }
+    list.innerHTML = d.items.map((item) => {
+      const addr = `${item.host}:${item.port}`;
+      if (item.kind === 'pairing') {
+        return `<div class="wifi-item">
+          <span class="addr">${esc(item.name)}</span>
+          <span class="pill amber">Pairing · ${esc(item.host)}:${item.port}</span>
+          <button class="btn tiny" data-disco-pair="${esc(addr)}">Use to pair</button>
+        </div>`;
+      }
+      return `<div class="wifi-item">
+        <span class="addr">${esc(item.name)}</span>
+        <span class="pill grey">${esc(addr)}</span>
+        <button class="btn tiny primary" data-disco-connect="${esc(addr)}">Connect</button>
+      </div>`;
+    }).join('');
   }
 
   function showConnResult() {
@@ -874,6 +934,84 @@
     refreshDevices();
   }
 
+  async function connectAddress(addr, label) {
+    const r = await api('/api/devices/connect', { method: 'POST', body: JSON.stringify({ addr }) });
+    if (r.ok) toast(`Connected to ${label || addr}`, 'ok');
+    else toast(`${label || addr}: ${r.message || r.error || 'connection failed'}`, 'err');
+    refreshDevices();
+    return r;
+  }
+
+  async function addSaved() {
+    const name = $('#saved-name').value.trim();
+    const address = $('#saved-addr').value.trim();
+    if (!address) { $('#saved-addr').focus(); return; }
+    const r = await api('/api/saved', { method: 'POST', body: JSON.stringify({ name, address }) });
+    if (r.ok) {
+      S.saved = r.saved || [];
+      $('#saved-name').value = '';
+      $('#saved-addr').value = '';
+      $('#saved-add-form').classList.add('hidden');
+      renderSaved();
+      toast('Saved device added', 'ok');
+    } else {
+      toast(r.error || 'Could not save device', 'err');
+    }
+  }
+
+  async function removeSaved(address) {
+    const r = await api('/api/saved/remove', { method: 'POST', body: JSON.stringify({ address }) });
+    if (r.ok) {
+      S.saved = r.saved || [];
+      renderSaved();
+    } else {
+      toast(r.error || 'Could not remove saved device', 'err');
+    }
+  }
+
+  function renderSaved() {
+    const list = $('#saved-list');
+    if (list) {
+      if (!S.saved.length) {
+        list.innerHTML = '<div class="device-empty">No saved devices</div>';
+      } else {
+        list.innerHTML = S.saved.map((d) => {
+          const addr = `${d.host}:${d.port}`;
+          const dev = S.devices.find((x) => x.serial === addr);
+          const online = dev && dev.state === 'device';
+          const action = online
+            ? `<button class="btn tiny" data-saved-open="${esc(dev.serial)}">Open</button>`
+            : `<button class="btn tiny primary" data-saved-connect="${esc(addr)}">Connect</button>`;
+          const pill = dev ? `<span class="pill ${stateInfo(dev.state).cls}">${esc(stateInfo(dev.state).label)}</span>` : '';
+          return `<div class="saved-item">
+            <span class="dot ${online ? 'ok' : ''}"></span>
+            <div class="s-main"><div class="s-name" title="${esc(d.name)}">${esc(d.name)}</div><div class="s-host">${esc(d.host)}</div></div>
+            <div class="s-actions">${pill}${action}<button class="icon-btn" data-saved-remove="${esc(addr)}" title="Remove saved device" aria-label="Remove saved device">✕</button></div>
+          </div>`;
+        }).join('');
+      }
+    }
+    renderSavedModal();
+  }
+
+  function renderSavedModal() {
+    const list = $('#saved-modal-list');
+    if (!list) return;
+    if (!S.saved.length) {
+      list.innerHTML = '<div class="modal-note">No saved devices yet. Add them from the sidebar.</div>';
+      return;
+    }
+    list.innerHTML = S.saved.map((d) => {
+      const addr = `${d.host}:${d.port}`;
+      const dev = S.devices.find((x) => x.serial === addr);
+      const online = dev && dev.state === 'device';
+      return `<div class="wifi-item">
+        <span class="addr">${esc(d.name)} · ${esc(addr)}</span>
+        <button class="btn tiny ${online ? '' : 'primary'}" data-saved-connect="${esc(addr)}">${online ? 'Reconnect' : 'Connect'}</button>
+      </div>`;
+    }).join('');
+  }
+
   async function refreshDevices() {
     const r = await api('/api/devices');
     if (r.ok && Array.isArray(r.devices)) {
@@ -899,6 +1037,30 @@
   // ---------------------------------------------------------------- wiring
   function wire() {
     $('#open-connect').addEventListener('click', openModal);
+    $('#saved-add-toggle').addEventListener('click', () => {
+      const form = $('#saved-add-form');
+      form.classList.toggle('hidden');
+      if (!form.classList.contains('hidden')) $('#saved-name').focus();
+    });
+    $('#saved-add-btn').addEventListener('click', addSaved);
+    for (const id of ['saved-name', 'saved-addr']) {
+      $('#' + id).addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); addSaved(); }
+        if (e.key === 'Escape') $('#saved-add-form').classList.add('hidden');
+      });
+    }
+    $('#saved-list').addEventListener('click', (e) => {
+      const con = e.target.closest('[data-saved-connect]');
+      if (con) {
+        const d = S.saved.find((x) => `${x.host}:${x.port}` === con.dataset.savedConnect);
+        connectAddress(con.dataset.savedConnect, d ? d.name : '');
+        return;
+      }
+      const open = e.target.closest('[data-saved-open]');
+      if (open) { selectDevice(open.dataset.savedOpen); return; }
+      const rm = e.target.closest('[data-saved-remove]');
+      if (rm) removeSaved(rm.dataset.savedRemove);
+    });
     $('#refresh-devices').addEventListener('click', (e) => {
       const btn = e.currentTarget;
       btn.classList.add('spinning');
@@ -984,6 +1146,31 @@
         renderConnPanel();
         return;
       }
+      if (e.target.closest('#disco-scan')) { scanNetwork(); return; }
+      const scol = e.target.closest('#saved-modal-list [data-saved-connect]');
+      if (scol) {
+        const addr = scol.dataset.savedConnect;
+        const d = S.saved.find((x) => `${x.host}:${x.port}` === addr);
+        connectAddress(addr, d ? d.name : '');
+        return;
+      }
+      const dc = e.target.closest('[data-disco-connect]');
+      if (dc) {
+        const input = $('#conn-addr');
+        if (input) input.value = dc.dataset.discoConnect;
+        doConnect();
+        return;
+      }
+      const dp = e.target.closest('[data-disco-pair]');
+      if (dp) {
+        S.connTab = 'pair';
+        S.connResult = null;
+        $$('#conn-tabs .seg').forEach((b) => b.classList.toggle('active', b.dataset.connTab === 'pair'));
+        renderConnPanel();
+        const pa = $('#pair-addr');
+        if (pa) { pa.value = dp.dataset.discoPair; $('#pair-code')?.focus(); }
+        return;
+      }
       if (e.target.closest('#conn-go')) { doConnect(); return; }
       if (e.target.closest('#pair-go')) { doPair(); return; }
       const disc = e.target.closest('[data-disconnect]');
@@ -1011,7 +1198,9 @@
       if (r && r.devices) {
         S.devices = r.devices;
         S.adb = r.adb || S.adb;
+        if (Array.isArray(r.saved)) S.saved = r.saved;
       }
+      renderSaved();
     } catch {}
     renderAdbStatus();
     renderEmpty();

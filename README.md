@@ -33,6 +33,14 @@ Everything is localhost-only by default. No cloud, no accounts, no telemetry.
 - **ADB auto-setup** — if `adb` isn't found (override, `$ADB_PATH`, managed
   download, Android SDK, `PATH`), the core can download Google's platform-tools
   and start the adb server itself.
+- **Saved devices** — keep named devices (e.g. TVs) with one-click Connect /
+  Open / Remove. Stored per installation in `saved-devices.json` under the app
+  data directory (`~/Library/Application Support/adb-manager/` on macOS,
+  `%LOCALAPPDATA%\adb-manager\` on Windows); nothing is pre-populated in source.
+- **Network discovery** — browses mDNS for `_adb-tls-connect` / `_adb-tls-pairing`
+  (and `_adb`) endpoints so phones with Wireless debugging show up in the Connect
+  dialog. On macOS this is what triggers the Privacy & Security → Local Network
+  prompt (declared via `NSLocalNetworkUsageDescription` / `NSBonjourServices`).
 
 The phone side is plain Android: enable *Developer options → USB debugging* (and
 *Wireless debugging* for Wi-Fi). The app only talks to the device through the
@@ -133,6 +141,10 @@ logic — it calls `server::run_in_background()` and loads the same URL.
 | POST | `/api/devices/{serial}/uninstall` | `{ "package": "…", "user0": false, "keepData": false }` |
 | WS | `/ws` | Server events: snapshot, devices, adb status, install jobs |
 | WS | `/ws/shell?serial=…&pty=1&cols=…&rows=…` | Interactive shell; binary output, JSON input |
+| GET | `/api/discover?timeout=2500` | mDNS discovery of wireless-debugging endpoints |
+| GET | `/api/saved` | List saved devices |
+| POST | `/api/saved` | `{ "name": "Living Room TV", "address": "192.168.1.50" }` (port defaults to 5555) |
+| POST | `/api/saved/remove` | `{ "address": "192.168.1.50:5555" }` |
 
 ## Testing
 

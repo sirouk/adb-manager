@@ -12,6 +12,9 @@ use tokio::process::Command;
 pub const ADB_BINARY: &str = if cfg!(windows) { "adb.exe" } else { "adb" };
 
 pub fn app_data_dir() -> PathBuf {
+    if let Some(dir) = env_path("ADB_MANAGER_DATA_DIR") {
+        return dir;
+    }
     #[cfg(target_os = "macos")]
     {
         home_dir().join("Library/Application Support/adb-manager")

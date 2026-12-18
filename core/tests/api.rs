@@ -35,14 +35,25 @@ async fn http(
     (status, body)
 }
 
+fn isolate_data_dir(dir: &tempfile::TempDir) {
+    std::env::set_var("ADB_MANAGER_DATA_DIR", dir.path().to_string_lossy().to_string());
+}
+
 fn parse_json(body: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or_else(|e| panic!("bad json {e}: {body}"))
+}
+
+/// Tests share ANDROID_ADB_SERVER_PORT, so they run one at a time.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 async fn setup() -> (std::net::SocketAddr, testkit::FakeAdb, tempfile::TempDir) {
     let fake = testkit::start_fake_adb(0).await.unwrap();
     std::env::set_var("ANDROID_ADB_SERVER_PORT", fake.port.to_string());
     let dir = tempfile::tempdir().unwrap();
+    isolate_data_dir(&dir);
     let fake_adb = dir.path().join(if cfg!(windows) { "adb.exe" } else { "adb" });
     std::fs::write(&fake_adb, b"#!/bin/sh\nexit 0\n").unwrap();
     let config = Config {
@@ -63,6 +74,7 @@ async fn setup() -> (std::net::SocketAddr, testkit::FakeAdb, tempfile::TempDir) 
 
 #[tokio::test]
 async fn api_devices_packages_and_actions() {
+    let _guard = serial();
     let (addr, _fake, _dir) = setup().await;
 
     let (status, body) = http(addr, "GET", "/api/status", None, b"").await;
@@ -128,6 +140,30 @@ async fn api_devices_packages_and_actions() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["message"], "connected to 10.0.0.5:5555");
 
+    let (_, body) = http(
+        addr,
+        "POST",
+        "/api/saved",
+        Some("application/json"),
+        br#"{"name":"Living Room","address":"192.168.1.50"}"#,
+    )
+    .await;
+    let v = parse_json(&body);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["saved"][0]["name"], "Living Room");
+    assert_eq!(v["saved"][0]["port"], 5555);
+    let (_, body) = http(addr, "GET", "/api/saved", None, b"").await;
+    assert_eq!(parse_json(&body)["saved"].as_array().unwrap().len(), 1);
+    let (_, body) = http(
+        addr,
+        "POST",
+        "/api/saved/remove",
+        Some("application/json"),
+        br#"{"address":"192.168.1.50:5555"}"#,
+    )
+    .await;
+    assert_eq!(parse_json(&body)["saved"].as_array().unwrap().len(), 0);
+
     let (status, body) = http(addr, "GET", "/", None, b"").await;
     assert_eq!(status, 200);
     assert!(body.contains("ADB Manager"));
@@ -135,6 +171,7 @@ async fn api_devices_packages_and_actions() {
 
 #[tokio::test]
 async fn ws_events_and_shell() {
+    let _guard = serial();
     let (addr, fake, _dir) = setup().await;
 
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
@@ -202,6 +239,7 @@ async fn ws_events_and_shell() {
 
 #[tokio::test]
 async fn auth_token_required_when_configured() {
+    let _guard = serial();
     let fake = testkit::start_fake_adb(0).await.unwrap();
     std::env::set_var("ANDROID_ADB_SERVER_PORT", fake.port.to_string());
     let dir = tempfile::tempdir().unwrap();
