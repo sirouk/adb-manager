@@ -131,6 +131,14 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Normalize artifact file names
+        run: |
+          cd artifacts
+          for f in *; do
+            n=$(printf '%s' "$f" | tr ' ' '.')
+            if [ "$f" != "$n" ]; then mv -- "$f" "$n"; fi
+          done
+          ls -1
       - uses: actions/setup-node@v4
         with:
           node-version: 22
