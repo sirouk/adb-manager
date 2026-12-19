@@ -84,7 +84,9 @@ install_macos_app() {
   need_app
   npm_deps
   say "Building ADB Manager for macOS (release)…"
-  npx tauri build
+  # Only the .app is needed for a local install; this avoids the disk-image
+  # helper that can fail while Finder has an old image mounted.
+  npx tauri build --bundles app
   local app="target/release/bundle/macos/ADB Manager.app"
   [ -d "$app" ] || fail "build finished but $app was not produced"
   mkdir -p "$prefix"
