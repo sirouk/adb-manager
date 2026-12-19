@@ -8,12 +8,15 @@ screenshots and open a real shell.**
 
 ## Download & install
 
-Prebuilt packages are published on the **Releases** page of this repository.
+Grab the latest packages from the [Releases page](https://github.com/sirouk/adb-manager/releases/latest).
+Every release ships `SHA256SUMS.txt` (and `.sig` signatures once release-signing
+secrets are configured — see [`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)).
 
 **Windows 10/11 (x64)**
 
-- Download `ADB Manager_<version>_x64-setup.exe` (installer), the `.msi`, or the
-  portable `ADB-Manager-windows-x64.exe` (no install needed).
+- `ADB.Manager_<version>_x64-setup.exe` — installer (recommended), or
+  `ADB.Manager_<version>_x64_en-US.msi` for managed installs.
+- `ADB-Manager-windows-x64.exe` — portable single executable, no install needed.
 - If SmartScreen appears: *More info → Run anyway* (builds are unsigned unless
   code-signing secrets are configured — see below).
 - Or build and install from source in one step:
@@ -25,8 +28,10 @@ Prebuilt packages are published on the **Releases** page of this repository.
 
 **macOS 11+ (Apple silicon or Intel)**
 
-- Download `ADB Manager_<version>_aarch64.dmg` / `_x64.dmg` (or the corresponding
-  `.zip`) from Releases and drag the app to Applications.
+- `ADB.Manager_<version>_aarch64.dmg` (Apple silicon) or
+  `ADB.Manager_<version>_x64.dmg` (Intel) — open the disk image and drag
+  **ADB Manager** to Applications. Zip builds (`ADB-Manager-macos-arm64.zip`,
+  `ADB-Manager-macos-x64.zip`) are also provided.
 - On first launch: if Gatekeeper says the developer cannot be verified,
   right-click the app → **Open**, or use System Settings → Privacy & Security →
   **Open Anyway**. Allow **Local Network** when asked so Wi-Fi ADB works.
@@ -35,7 +40,7 @@ Prebuilt packages are published on the **Releases** page of this repository.
   ./install.sh
   ```
 
-**Linux** — use the `adb-manager-core` binary from Releases (or `cargo build -p
+**Linux** — download `adb-manager-core` from Releases (or `cargo build -p
 adb-manager-core --release`) and open it in a browser:
 
 ```sh
