@@ -1,9 +1,52 @@
 # ADB Manager
 
 A small, fast, native-feeling manager for Android devices over USB or Wi-Fi:
-**see your devices, install APKs, uninstall apps, and open a real shell.**
+**see your devices, install APKs, manage apps, browse files, watch logs, take
+screenshots and open a real shell.**
 
-It is built the same way on every platform:
+![ADB Manager overview](docs/overview.png)
+
+## Download & install
+
+Prebuilt packages are published on the **Releases** page of this repository.
+
+**Windows 10/11 (x64)**
+
+- Download `ADB Manager_<version>_x64-setup.exe` (installer), the `.msi`, or the
+  portable `ADB-Manager-windows-x64.exe` (no install needed).
+- If SmartScreen appears: *More info → Run anyway* (builds are unsigned unless
+  code-signing secrets are configured — see below).
+- Or build and install from source in one step:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File install.ps1
+  ```
+- Requires Microsoft Edge WebView2 (preinstalled on Windows 11; the installer
+  adds it on Windows 10).
+
+**macOS 11+ (Apple silicon or Intel)**
+
+- Download `ADB Manager_<version>_aarch64.dmg` / `_x64.dmg` (or the corresponding
+  `.zip`) from Releases and drag the app to Applications.
+- On first launch: if Gatekeeper says the developer cannot be verified,
+  right-click the app → **Open**, or use System Settings → Privacy & Security →
+  **Open Anyway**. Allow **Local Network** when asked so Wi-Fi ADB works.
+- Or build and install from source in one step:
+  ```sh
+  ./install.sh
+  ```
+
+**Linux** — use the `adb-manager-core` binary from Releases (or `cargo build -p
+adb-manager-core --release`) and open it in a browser:
+
+```sh
+adb-manager-core serve --open     # http://127.0.0.1:8787/ — installable PWA
+```
+
+Everything is localhost-only by default. No cloud, no accounts, no telemetry.
+
+## How it is built
+
+It is the same app on every platform:
 
 - **Core** (`core/`, Rust): speaks the ADB wire protocol directly to the local adb
   server (host queries, transport switching, `shell,v2` with PTY/exit codes,
@@ -13,8 +56,6 @@ It is built the same way on every platform:
 - **Desktop app** (`src-tauri/`): a Tauri 2 shell that embeds the core in-process on
   a random loopback port and shows the same UI in a native window.
   Produces a macOS `.app` / `.dmg` on macOS, and an `.exe` / `.msi` on Windows.
-
-Everything is localhost-only by default. No cloud, no accounts, no telemetry.
 
 ## Features
 
@@ -86,12 +127,15 @@ and how to verify downloads (`node scripts/verify-release.mjs <file>`).
 
 ## Quick start
 
-### One-command install
+### One-command build & install from source
 
 ```sh
-./install.sh              # macOS: builds and installs ~/Applications/ADB Manager.app
-                          # Windows (Git Bash): builds and installs ADB Manager.exe
-                          # Linux: installs the adb-manager-core daemon to ~/.local/bin
+# macOS — builds and copies to ~/Applications/ADB Manager.app
+./install.sh
+# Windows (PowerShell) — builds and installs to %LOCALAPPDATA%\Programs\ADB Manager
+powershell -ExecutionPolicy Bypass -File install.ps1
+# Windows (Git Bash) or Linux
+./install.sh              # Linux installs the adb-manager-core daemon to ~/.local/bin
 ./install.sh --core-only  # any OS: just the adb-manager-core binary (~/.local/bin)
 ```
 
@@ -220,9 +264,9 @@ ANDROID_ADB_SERVER_PORT=15037 cargo run -p adb-manager-core -- serve
 
 The fake server implements `host:version`, `host:devices-l`, `host:track-devices-l`,
 `host:connect/disconnect/pair`, `shell,v2,raw`, legacy `shell:`, `shell,v2,pty`
-(echo + resize + exit) and `sync:` SEND — so the whole app can be exercised
-without a phone. Real devices were validated against the same flows by the unit
-tests of the protocol client; on a machine with `adb` and a device you can run
+(echo + resize + exit) and `sync:` SEND/RECV — so the whole app can be exercised
+without a phone. The same flows are exercised against real Android/Fire TV
+devices in practice; on a machine with `adb` and a device you can run
 `adb-manager-core doctor`.
 
 ## License
@@ -241,4 +285,6 @@ ADBLink or the Android Open Source Project.
   it works on all Android versions and lets the UI show upload and push progress
   separately. Split APKs / AAB bundles are not supported yet.
 - Uninstalling a preinstalled system app removes it for the current user only.
-- The macOS app is ad-hoc signed unless you configure signing in `tauri.conf.json`.
+- Release binaries are ad-hoc/unsigned until the Apple Developer ID or Windows
+  certificate secrets described above are added; the release workflow signs and
+  notarizes automatically once they are present.

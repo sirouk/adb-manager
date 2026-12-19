@@ -7,6 +7,7 @@
 #   ./install.sh --prefix DIR install prefix (default: ~/Applications on macOS,
 #                             ~/.local on Linux, %LOCALAPPDATA%\Programs on Windows)
 #
+# On Windows PowerShell you can also run:  powershell -ExecutionPolicy Bypass -File install.ps1
 # After installing, launch "ADB Manager" from your Applications/Start menu,
 # or run `adb-manager-core serve --open` for browser/PWA mode.
 
@@ -19,7 +20,7 @@ MODE="app"
 PREFIX=""
 
 usage() {
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
