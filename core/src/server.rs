@@ -140,6 +140,17 @@ pub fn uploads_dir() -> std::path::PathBuf {
     crate::adb::app_data_dir().join("uploads")
 }
 
+async fn ensure_uploads_dir() -> std::io::Result<std::path::PathBuf> {
+    let dir = uploads_dir();
+    tokio::fs::create_dir_all(&dir).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
+    Ok(dir)
+}
+
 /// Removes stale upload files left behind by interrupted installs.
 pub fn cleanup_uploads() {
     let dir = uploads_dir();
@@ -693,10 +704,10 @@ async fn api_install(
         state.job_seq.fetch_add(1, Ordering::Relaxed),
         nanos
     );
-    let tmp_dir = uploads_dir();
-    if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
+    let tmp_dir = match ensure_uploads_dir().await {
+        Ok(d) => d,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     let tmp_path = tmp_dir.join(format!("{job_id}.apk"));
 
     let mut options = InstallOptions {
@@ -1200,10 +1211,10 @@ async fn api_files_upload(AxPath(serial): AxPath<String>, mut multipart: Multipa
     if !valid_serial(&serial) {
         return err_json(StatusCode::BAD_REQUEST, "bad serial");
     }
-    let tmp_dir = uploads_dir();
-    if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
+    let tmp_dir = match ensure_uploads_dir().await {
+        Ok(d) => d,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1284,6 +1295,32 @@ struct PathRequest {
     path: String,
 }
 
+fn safe_delete_path(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_end_matches('/');
+    if !valid_remote_path(trimmed) {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in trimmed.split('/').skip(1) {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        parts.push(part);
+    }
+    // Only paths inside a top-level folder may be deleted.
+    if parts.len() < 2 {
+        return None;
+    }
+    let normalized = format!("/{}", parts.join("/"));
+    const PROTECTED: [&str; 8] = [
+        "/system", "/vendor", "/data", "/proc", "/sys", "/dev", "/sdcard", "/storage",
+    ];
+    if PROTECTED.contains(&normalized.as_str()) {
+        return None;
+    }
+    Some(normalized)
+}
+
 async fn api_files_delete(
     AxPath(serial): AxPath<String>,
     Json(body): Json<PathRequest>,
@@ -1291,14 +1328,10 @@ async fn api_files_delete(
     if !valid_serial(&serial) {
         return err_json(StatusCode::BAD_REQUEST, "bad serial");
     }
-    let path = body.path.trim().trim_end_matches('/');
-    const PROTECTED: [&str; 9] = [
-        "/", "/system", "/vendor", "/data", "/proc", "/sys", "/dev", "/sdcard", "/storage",
-    ];
-    if !valid_remote_path(path) || PROTECTED.contains(&path) || path.matches('/').count() < 2 {
+    let Some(path) = safe_delete_path(&body.path) else {
         return err_json(StatusCode::BAD_REQUEST, "refusing to delete this path");
-    }
-    let cmd = format!("rm -rf {}", sh_quote(path));
+    };
+    let cmd = format!("rm -rf {}", sh_quote(&path));
     match protocol::run_command(&serial, &cmd).await {
         Ok(out) if out.exit == 0 => ok_json(json!({"ok": true})),
         Ok(out) => err_json(

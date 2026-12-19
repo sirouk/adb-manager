@@ -484,3 +484,37 @@ async fn security_host_origin_and_headers() {
     .await;
     assert_eq!(parse_json(&body)["ok"], false);
 }
+
+#[tokio::test]
+async fn delete_path_validation() {
+    let _guard = serial().await;
+    let (addr, _fake, _dir) = setup().await;
+    for path in [
+        "/sdcard/..",
+        "/sdcard/.",
+        "/sdcard/../..",
+        "/",
+        "/system",
+        "/sdcard",
+    ] {
+        let body = format!(r#"{{"path":"{path}"}}"#);
+        let (_, resp) = http(
+            addr,
+            "POST",
+            "/api/devices/FAKE123/files/delete",
+            Some("application/json"),
+            body.as_bytes(),
+        )
+        .await;
+        assert_eq!(parse_json(&resp)["ok"], false, "should refuse {path}");
+    }
+    let (_, resp) = http(
+        addr,
+        "POST",
+        "/api/devices/FAKE123/files/delete",
+        Some("application/json"),
+        br#"{"path":"/sdcard/Download/old.bin"}"#,
+    )
+    .await;
+    assert_eq!(parse_json(&resp)["ok"], true);
+}
