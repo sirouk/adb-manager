@@ -70,7 +70,17 @@ standard adb server on your own machine.
   the repository and app bundles ship with no saved devices or identifying
   information.
 
-See [`SECURITY.md`](SECURITY.md) for the full notes and vulnerability reporting.
+See [`SECURITY.md`](SECURITY.md) for the full notes and vulnerability reporting,
+and [`PRIVACY.md`](PRIVACY.md) for exactly what the app stores and where.
+
+## Works everywhere
+
+- macOS (Apple silicon and Intel), Windows x64, and Linux (core + PWA).
+- Unicode device, file and app names work end to end, including non-Latin and
+  right-to-left text (names are rendered with automatic text direction), and
+  file sizes are formatted with the system locale's number conventions.
+- Accessibility: keyboard focus rings, ARIA labels on icon buttons, and honouring
+  `prefers-reduced-motion`. The interface language is English.
 
 ## Quick start
 
@@ -94,7 +104,20 @@ See [`SECURITY.md`](SECURITY.md) for the full notes and vulnerability reporting.
 CI (`.github/workflows/ci.yml`) runs the tests on all three OSes and builds
 artifacts for macOS arm64 + x64, Windows x64 (installers) and Linux x64 (core)
 on every push. Pushing a tag like `v1.0.0` runs `.github/workflows/release.yml`,
-which builds all platform artifacts and attaches them to a GitHub Release.
+which builds all platform artifacts, writes `SHA256SUMS.txt`, and attaches
+everything to a GitHub Release.
+
+**Optional code signing for public releases** (recommended so Gatekeeper and
+SmartScreen trust the downloads): configure repository secrets and the release
+workflow signs and notarizes automatically.
+
+- macOS: `APPLE_CERTIFICATE` (base64 `.p12`), `APPLE_CERTIFICATE_PASSWORD`,
+  `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`.
+- Windows: `WINDOWS_CERTIFICATE` (base64 `.pfx`) and
+  `WINDOWS_CERTIFICATE_PASSWORD`.
+
+Without those secrets the workflow still builds working (ad-hoc/unsigned)
+artifacts and prints a note.
 
 ### Desktop app (macOS / Windows)
 

@@ -2065,3 +2065,40 @@ pub fn open_in_browser(url: &str) {
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_quoting_handles_special_characters() {
+        assert_eq!(sh_quote("/sdcard/a b.txt"), "'/sdcard/a b.txt'");
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+        assert_eq!(sh_quote("$(reboot); `id`"), "'$(reboot); `id`'");
+        assert_eq!(sh_quote("/sdcard/写真 写真.txt"), "'/sdcard/写真 写真.txt'");
+    }
+
+    #[test]
+    fn delete_paths_are_normalized_and_guarded() {
+        assert_eq!(
+            safe_delete_path("/sdcard/Download/old.bin").as_deref(),
+            Some("/sdcard/Download/old.bin")
+        );
+        assert_eq!(
+            safe_delete_path("/sdcard/写真/写真.txt/").as_deref(),
+            Some("/sdcard/写真/写真.txt")
+        );
+        for bad in [
+            "/",
+            "/sdcard",
+            "/system",
+            "/sdcard/..",
+            "/sdcard/.",
+            "/sdcard//x",
+            "sdcard/x",
+            "",
+        ] {
+            assert_eq!(safe_delete_path(bad), None, "should reject {bad:?}");
+        }
+    }
+}

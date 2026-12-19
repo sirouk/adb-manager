@@ -231,7 +231,7 @@ fn fake_command(cmd: &str) -> (Vec<u8>, String, u8) {
         if cmd.contains("/nope") {
             text("__ADB_ERR__\n")
         } else {
-            text("__ADB_OK__\nd\t0\tDownload\nf\t42\tnote.txt\n")
+            text("__ADB_OK__\nd\t0\tDownload\nf\t42\tnote.txt\nf\t7\tÜnïcode 写真.txt\n")
         }
     } else if cmd.starts_with("dumpsys package") {
         if cmd.contains("com.example.app") {

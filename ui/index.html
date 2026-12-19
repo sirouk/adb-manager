@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>ADB Manager</title>
   <meta name="theme-color" content="#0a0c0f">
+  <meta name="color-scheme" content="dark">
   <meta name="description" content="Android devices, app installs and shell">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" type="image/png" href="/icons/icon-192.png">
@@ -47,9 +48,9 @@
         </button>
       </div>
       <div id="saved-add-form" class="saved-form hidden">
-        <input id="saved-name" placeholder="Name (e.g. Living Room TV)" autocomplete="off" spellcheck="false">
+        <input id="saved-name" dir="auto" placeholder="Name (e.g. Living Room TV)" autocomplete="off" spellcheck="false">
         <div class="saved-form-row">
-          <input id="saved-addr" placeholder="192.168.1.50" autocomplete="off" spellcheck="false">
+          <input id="saved-addr" dir="auto" placeholder="192.168.1.50" autocomplete="off" spellcheck="false">
           <button id="saved-add-btn" class="btn tiny primary">Add</button>
         </div>
       </div>
@@ -143,7 +144,7 @@
               <button id="files-up" class="icon-btn" title="Parent folder" aria-label="Parent folder">
                 <svg viewBox="0 0 20 20" width="15" height="15"><path d="M12 4l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>
-              <input id="files-path" class="path-input" spellcheck="false" autocomplete="off" aria-label="Device path">
+              <input id="files-path" class="path-input" dir="ltr" spellcheck="false" autocomplete="off" aria-label="Device path">
               <button id="files-go" class="btn ghost small">Go</button>
               <button id="files-refresh" class="icon-btn" title="Reload folder" aria-label="Reload folder">
                 <svg viewBox="0 0 20 20" width="15" height="15"><path d="M16.3 8.2A6.5 6.5 0 1 0 16.5 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M16.8 4.4v4h-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>

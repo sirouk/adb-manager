@@ -518,3 +518,50 @@ async fn delete_path_validation() {
     .await;
     assert_eq!(parse_json(&resp)["ok"], true);
 }
+
+#[tokio::test]
+async fn unicode_paths_round_trip() {
+    let _guard = serial().await;
+    let (addr, fake, _dir) = setup().await;
+
+    // Listing carries UTF-8 names intact.
+    let (_, body) = http(
+        addr,
+        "GET",
+        "/api/devices/FAKE123/files?path=/sdcard",
+        None,
+        b"",
+    )
+    .await;
+    let v = parse_json(&body);
+    assert_eq!(v["entries"][2]["name"], "Ünïcode 写真.txt");
+
+    // Multipart upload with a UTF-8 filename reaches the device unchanged.
+    let boundary = "----adbmanagerboundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n/sdcard\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"写真 Ünïcode ファイル.apk\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+    body.extend_from_slice(b"hello");
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let (status, resp) = http(
+        addr,
+        "POST",
+        "/api/devices/FAKE123/files/upload",
+        Some(&format!("multipart/form-data; boundary={boundary}")),
+        &body,
+    )
+    .await;
+    assert_eq!(status, 200, "{resp}");
+    let v = parse_json(&resp);
+    assert_eq!(v["ok"], true, "{resp}");
+    assert_eq!(v["path"], "/sdcard/写真 Ünïcode ファイル.apk");
+    let pushed = fake.pushed.lock().unwrap();
+    assert_eq!(
+        pushed.last().unwrap().remote,
+        "/sdcard/写真 Ünïcode ファイル.apk"
+    );
+    assert_eq!(pushed.last().unwrap().data, b"hello");
+}

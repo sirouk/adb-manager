@@ -8,12 +8,26 @@
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  // Locale-aware number formatting so sizes read naturally worldwide.
+  let NUM = null;
+  try {
+    NUM = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+  } catch { NUM = null; }
+  let NUM2 = null;
+  try {
+    NUM2 = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  } catch { NUM2 = null; }
+  const fmtNum = (n, digits = 1) => {
+    if (digits === 2 && NUM2) return NUM2.format(n);
+    if (NUM) return NUM.format(n);
+    return n.toFixed(digits);
+  };
   const fmtBytes = (n) => {
     if (!Number.isFinite(n)) return '';
     if (n < 1024) return `${n} B`;
-    if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
-    if (n < 1073741824) return `${(n / 1048576).toFixed(1)} MB`;
-    return `${(n / 1073741824).toFixed(2)} GB`;
+    if (n < 1048576) return `${fmtNum(n / 1024, 1)} KB`;
+    if (n < 1073741824) return `${fmtNum(n / 1048576, 1)} MB`;
+    return `${fmtNum(n / 1073741824, 2)} GB`;
   };
 
   function authHeaders(extra) {
@@ -283,7 +297,7 @@
     header.innerHTML = `
       <div class="device-avatar">${ICONS.phone}</div>
       <div class="device-title">
-        <h2>${esc(name)}</h2>
+        <h2 dir="auto">${esc(name)}</h2>
         <div class="device-sub">
           <span class="serial">${esc(dev.serial)}</span>
           <span class="pill ${si.cls}">${esc(si.label)}</span>
@@ -474,7 +488,7 @@
       return `
         <div class="pkg-row">
           <div class="pkg-main">
-            <div class="pkg-name">${esc(pkg)}</div>
+            <div class="pkg-name" dir="auto">${esc(pkg)}</div>
             ${p.apk_path ? `<div class="pkg-path">${esc(p.apk_path)}</div>` : ''}
           </div>
           <div class="pkg-actions">${actions}</div>
@@ -904,7 +918,7 @@
 
     // Device info
     const ov = S.overview || {};
-    const row = (k, v) => (v ? `<div class="kv"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>` : '');
+    const row = (k, v) => (v ? `<div class="kv"><span class="k">${esc(k)}</span><span class="v" dir="auto">${esc(v)}</span></div>` : '');
     const uptime = st && Number.isFinite(st.uptime) ? fmtDuration(st.uptime) : null;
     $('#device-info-card').innerHTML = `<h2>Device</h2><div class="kv-list">
       ${row('Model', ov.model || (dev.model ? dev.model.replace(/_/g, ' ') : null))}
@@ -1082,7 +1096,7 @@
         body.innerHTML = `<div class="modal-note" style="color:#ff9c9c">${esc(r.error || 'Could not read app info')}</div>`;
         return;
       }
-      const row = (k, v) => (v ? `<div class="kv"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>` : '');
+      const row = (k, v) => (v ? `<div class="kv"><span class="k">${esc(k)}</span><span class="v" dir="auto">${esc(v)}</span></div>` : '');
       body.innerHTML = `<div class="kv-list">
         ${row('Package', r.package)}
         ${row('Version', r.version_name ? `${r.version_name} (${r.version_code || '?'})` : r.version_code)}
@@ -1189,7 +1203,7 @@
     list.innerHTML = S.files.entries.map((f) => `
       <div class="file-row ${f.dir ? 'dir' : ''}" data-file="${esc(f.name)}" data-dir="${f.dir ? '1' : '0'}">
         <span class="f-icon ${f.dir ? 'folder' : ''}">${f.dir ? ICON.folder : ICON.file}</span>
-        <span class="f-name" title="${esc(f.name)}">${esc(f.name)}</span>
+        <span class="f-name" dir="auto" title="${esc(f.name)}">${esc(f.name)}</span>
         <span class="f-size">${f.dir ? '' : (Number.isFinite(f.size) ? fmtBytes(f.size) : '')}</span>
         <span class="f-actions">
           ${f.dir ? '' : `<button class="icon-btn" data-file-download="${esc(f.name)}" title="Download" aria-label="Download">${ICON.download}</button>`}
@@ -1615,7 +1629,7 @@
           const pill = dev ? `<span class="pill ${stateInfo(dev.state).cls}">${esc(stateInfo(dev.state).label)}</span>` : '';
           return `<div class="saved-item">
             <span class="dot ${online ? 'ok' : ''}"></span>
-            <div class="s-main"><div class="s-name" title="${esc(d.name)}">${esc(d.name)}</div><div class="s-host">${esc(d.host)}</div></div>
+            <div class="s-main"><div class="s-name" dir="auto" title="${esc(d.name)}">${esc(d.name)}</div><div class="s-host">${esc(d.host)}</div></div>
             <div class="s-actions">${pill}${action}<button class="icon-btn" data-saved-remove="${esc(addr)}" title="Remove saved device" aria-label="Remove saved device">✕</button></div>
           </div>`;
         }).join('');

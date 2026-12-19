@@ -25,6 +25,28 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Configure macOS signing (optional)
+        env:
+          IN_CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          IN_CERT_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          IN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          IN_APPLE_ID: ${{ secrets.APPLE_ID }}
+          IN_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          IN_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$IN_CERT" ]; then
+            {
+              echo "APPLE_CERTIFICATE=$IN_CERT"
+              echo "APPLE_CERTIFICATE_PASSWORD=$IN_CERT_PASS"
+              echo "APPLE_SIGNING_IDENTITY=$IN_IDENTITY"
+              echo "APPLE_ID=$IN_APPLE_ID"
+              echo "APPLE_PASSWORD=$IN_APPLE_PASSWORD"
+              echo "APPLE_TEAM_ID=$IN_TEAM_ID"
+            } >> "$GITHUB_ENV"
+            echo "macOS signing + notarization secrets detected"
+          else
+            echo "No APPLE_CERTIFICATE secret: building an ad-hoc signed app"
+          fi
       - run: npm install --no-audit --no-fund
       - name: Build app and dmg
         run: npm run build
@@ -49,6 +71,27 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Configure Windows signing (optional)
+        env:
+          IN_CERT: ${{ secrets.WINDOWS_CERTIFICATE }}
+          IN_CERT_PASS: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        shell: pwsh
+        run: |
+          if ($env:IN_CERT) {
+            $pfx = Join-Path $env:RUNNER_TEMP "win-cert.pfx"
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:IN_CERT))
+            $sec = ConvertTo-SecureString -String $env:IN_CERT_PASS -Force -AsPlainText
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $sec
+            $confPath = "src-tauri/tauri.conf.json"
+            $conf = Get-Content $confPath -Raw | ConvertFrom-Json
+            $conf.bundle.windows | Add-Member -NotePropertyName certificateThumbprint -NotePropertyValue $cert.Thumbprint -Force
+            $conf.bundle.windows | Add-Member -NotePropertyName digestAlgorithm -NotePropertyValue "sha256" -Force
+            $conf.bundle.windows | Add-Member -NotePropertyName timestampUrl -NotePropertyValue "http://timestamp.digicert.com" -Force
+            $conf | ConvertTo-Json -Depth 32 | Set-Content $confPath -Encoding utf8
+            Write-Host "Windows Authenticode signing enabled"
+          } else {
+            Write-Host "No WINDOWS_CERTIFICATE secret: building an unsigned installer"
+          }
       - run: npm install --no-audit --no-fund
       - name: Build installers
         run: npm run build
@@ -86,6 +129,11 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Write SHA-256 checksums
+        run: |
+          cd artifacts
+          find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum | sed 's#\./##' > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
