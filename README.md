@@ -71,7 +71,9 @@ standard adb server on your own machine.
   information.
 
 See [`SECURITY.md`](SECURITY.md) for the full notes and vulnerability reporting,
-and [`PRIVACY.md`](PRIVACY.md) for exactly what the app stores and where.
+[`PRIVACY.md`](PRIVACY.md) for exactly what the app stores and where, and
+[`RELEASE_SIGNING.md`](RELEASE_SIGNING.md) for the release-signing public key
+and how to verify downloads (`node scripts/verify-release.mjs <file>`).
 
 ## Works everywhere
 

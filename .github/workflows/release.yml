@@ -124,11 +124,31 @@ jobs:
   publish:
     needs: [build-macos, build-windows, build-linux]
     runs-on: ubuntu-latest
+    env:
+      SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Sign artifacts (optional)
+        if: env.SIGNING_KEY != ''
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          cd artifacts
+          for f in *; do
+            case "$f" in
+              *.sig|SHA256SUMS.txt) continue ;;
+            esac
+            [ -f "$f" ] || continue
+            npx --yes @tauri-apps/cli@2 signer sign "$f"
+          done
+          echo "Signed artifacts with the release key"
       - name: Write SHA-256 checksums
         run: |
           cd artifacts
