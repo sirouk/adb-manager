@@ -12,7 +12,7 @@ use axum::{
     },
     http::{header, HeaderValue, StatusCode, Uri},
     middleware::{self, Next},
-    response::{ IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -47,6 +47,8 @@ pub struct AppState {
     pub adb_status: RwLock<AdbStatus>,
     pub events: broadcast::Sender<String>,
     pub token: Option<String>,
+    allowed_hosts: Vec<String>,
+    allow_any_host: bool,
     setup_lock: tokio::sync::Mutex<()>,
     job_seq: AtomicU64,
 }
@@ -108,15 +110,63 @@ pub struct Running {
 
 pub fn build_state(config: &Config) -> Arc<AppState> {
     let (events, _) = broadcast::channel(512);
+    let bind = config.bind.trim().trim_matches(['[', ']']);
+    // Wildcard binds accept any Host header; explicit binds only answer to their
+    // own address, loopback names, and never to arbitrary DNS-rebinding hosts.
+    let allow_any_host = matches!(bind, "0.0.0.0" | "::");
+    let mut allowed_hosts = vec![
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+        "::1".to_string(),
+    ];
+    if !allow_any_host && !bind.is_empty() && !allowed_hosts.iter().any(|h| h == bind) {
+        allowed_hosts.push(bind.to_string());
+    }
     Arc::new(AppState {
         adb: AdbManager::new(config.adb_path.clone()),
         devices: RwLock::new(Vec::new()),
         adb_status: RwLock::new(AdbStatus::default()),
         events,
         token: config.token.clone(),
+        allowed_hosts,
+        allow_any_host,
         setup_lock: tokio::sync::Mutex::new(()),
         job_seq: AtomicU64::new(1),
     })
+}
+
+/// Private per-user staging directory for uploads (not the shared temp dir).
+pub fn uploads_dir() -> std::path::PathBuf {
+    crate::adb::app_data_dir().join("uploads")
+}
+
+/// Removes stale upload files left behind by interrupted installs.
+pub fn cleanup_uploads() {
+    let dir = uploads_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .saturating_sub(24 * 3600);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() < cutoff)
+            .unwrap_or(false);
+        if old {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -315,7 +365,10 @@ async fn api_set_adb_path(
         .map(PathBuf::from);
     if let Some(p) = &path {
         if !p.is_file() {
-            return err_json(StatusCode::BAD_REQUEST, format!("{} is not a file", p.display()));
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                format!("{} is not a file", p.display()),
+            );
         }
     }
     state.adb.set_override(path);
@@ -393,7 +446,10 @@ async fn api_pair(Json(body): Json<PairRequest>) -> Response {
     let addr = clean_addr(&body.addr);
     let code = body.code.trim().to_string();
     if addr.is_empty() || code.is_empty() {
-        return err_json(StatusCode::BAD_REQUEST, "pairing needs host:port and the code");
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "pairing needs host:port and the code",
+        );
     }
     match protocol::pair_network(&addr, &code).await {
         Ok(message) => {
@@ -431,7 +487,10 @@ struct SavedRequest {
     address: String,
 }
 
-async fn api_saved_add(State(state): State<Arc<AppState>>, Json(body): Json<SavedRequest>) -> Response {
+async fn api_saved_add(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SavedRequest>,
+) -> Response {
     match saved::add(&body.name, &body.address) {
         Ok(list) => {
             state.emit(json!({"type": "saved", "saved": list}));
@@ -441,7 +500,10 @@ async fn api_saved_add(State(state): State<Arc<AppState>>, Json(body): Json<Save
     }
 }
 
-async fn api_saved_remove(State(state): State<Arc<AppState>>, Json(body): Json<SavedRequest>) -> Response {
+async fn api_saved_remove(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SavedRequest>,
+) -> Response {
     match saved::remove(&body.address) {
         Ok(list) => {
             state.emit(json!({"type": "saved", "saved": list}));
@@ -474,11 +536,7 @@ async fn api_overview(AxPath(serial): AxPath<String>) -> Response {
     let cmd = "getprop ro.product.manufacturer; getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.product.device; getprop ro.build.display.id; getprop ro.build.version.security_patch";
     match protocol::run_command(&serial, cmd).await {
         Ok(out) => {
-            let lines: Vec<String> = out
-                .stdout
-                .lines()
-                .map(|l| l.trim().to_string())
-                .collect();
+            let lines: Vec<String> = out.stdout.lines().map(|l| l.trim().to_string()).collect();
             let get = |i: usize| lines.get(i).cloned().filter(|s| !s.is_empty());
             ok_json(json!({
                 "ok": true,
@@ -507,10 +565,7 @@ struct PackageInfo {
     apk_path: Option<String>,
 }
 
-async fn api_packages(
-    AxPath(serial): AxPath<String>,
-    Query(q): Query<PackagesQuery>,
-) -> Response {
+async fn api_packages(AxPath(serial): AxPath<String>, Query(q): Query<PackagesQuery>) -> Response {
     if !valid_serial(&serial) {
         return err_json(StatusCode::BAD_REQUEST, "bad serial");
     }
@@ -591,8 +646,7 @@ async fn api_uninstall(
 fn last_meaningful_line(text: &str) -> Option<String> {
     text.lines()
         .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .last()
+        .rfind(|l| !l.is_empty())
         .map(|l| l.chars().take(400).collect())
 }
 
@@ -634,8 +688,12 @@ async fn api_install(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let job_id = format!("{:x}{:x}", state.job_seq.fetch_add(1, Ordering::Relaxed), nanos);
-    let tmp_dir = std::env::temp_dir().join("adb-manager-uploads");
+    let job_id = format!(
+        "{:x}{:x}",
+        state.job_seq.fetch_add(1, Ordering::Relaxed),
+        nanos
+    );
+    let tmp_dir = uploads_dir();
     if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
@@ -853,8 +911,7 @@ async fn api_stats(AxPath(serial): AxPath<String>) -> Response {
     let kb = |key: &str| -> Option<u64> {
         mem_text.lines().find_map(|l| {
             let rest = l.strip_prefix(key)?;
-            rest.trim()
-                .split_whitespace()
+            rest.split_whitespace()
                 .next()
                 .and_then(|v| v.parse::<u64>().ok())
         })
@@ -915,7 +972,10 @@ async fn api_screenshot(AxPath(serial): AxPath<String>) -> Response {
             bytes,
         )
             .into_response(),
-        Ok(_) => err_json(StatusCode::BAD_GATEWAY, "device did not return a PNG screenshot"),
+        Ok(_) => err_json(
+            StatusCode::BAD_GATEWAY,
+            "device did not return a PNG screenshot",
+        ),
         Err(e) => adb_err(e),
     }
 }
@@ -952,7 +1012,10 @@ async fn api_screenshot_save(AxPath(serial): AxPath<String>) -> Response {
                 Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             }
         }
-        Ok(_) => err_json(StatusCode::BAD_GATEWAY, "device did not return a PNG screenshot"),
+        Ok(_) => err_json(
+            StatusCode::BAD_GATEWAY,
+            "device did not return a PNG screenshot",
+        ),
         Err(e) => adb_err(e),
     }
 }
@@ -963,7 +1026,9 @@ struct ControlRequest {
 }
 
 async fn device_ip(serial: &str) -> Option<String> {
-    let out = protocol::run_command(serial, "ip route 2>/dev/null").await.ok()?;
+    let out = protocol::run_command(serial, "ip route 2>/dev/null")
+        .await
+        .ok()?;
     for line in out.stdout.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if let Some(idx) = cols.iter().position(|c| *c == "src") {
@@ -990,11 +1055,7 @@ async fn api_control(AxPath(serial): AxPath<String>, Json(body): Json<ControlReq
             };
             // The transport usually drops as the device reboots; treat that as success.
             let message = match protocol::run_command(&serial, cmd).await {
-                Ok(out) if out.exit != 0 => format!(
-                    "{}{}",
-                    out.stdout.trim(),
-                    out.stderr.trim()
-                ),
+                Ok(out) if out.exit != 0 => format!("{}{}", out.stdout.trim(), out.stderr.trim()),
                 _ => format!("{cmd} sent"),
             };
             ok_json(json!({"ok": true, "message": message}))
@@ -1015,7 +1076,8 @@ async fn api_control(AxPath(serial): AxPath<String>, Json(body): Json<ControlReq
                 let ip = device_ip(&serial).await;
                 let message = match &ip {
                     Some(ip) => format!("Wireless ADB enabled · connect to {ip}:5555"),
-                    None => "Wireless ADB enabled on port 5555 — connect using the device's IP".to_string(),
+                    None => "Wireless ADB enabled on port 5555 — connect using the device's IP"
+                        .to_string(),
                 };
                 ok_json(json!({"ok": true, "message": message, "ip": ip, "port": 5555}))
             }
@@ -1091,11 +1153,18 @@ async fn api_files_list(AxPath(serial): AxPath<String>, Query(q): Query<PathQuer
             size: size.filter(|_| kind != "d"),
         });
     }
-    entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    entries.sort_by(|a, b| {
+        b.dir
+            .cmp(&a.dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     ok_json(json!({"ok": true, "path": path, "entries": entries}))
 }
 
-async fn api_files_download(AxPath(serial): AxPath<String>, Query(q): Query<PathQuery>) -> Response {
+async fn api_files_download(
+    AxPath(serial): AxPath<String>,
+    Query(q): Query<PathQuery>,
+) -> Response {
     if !valid_serial(&serial) {
         return err_json(StatusCode::BAD_REQUEST, "bad serial");
     }
@@ -1109,7 +1178,10 @@ async fn api_files_download(AxPath(serial): AxPath<String>, Query(q): Query<Path
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || "._- ()".contains(*c))
                 .collect();
-            let disposition = format!("attachment; filename=\"{}\"", if safe.is_empty() { "file".into() } else { safe });
+            let disposition = format!(
+                "attachment; filename=\"{}\"",
+                if safe.is_empty() { "file".into() } else { safe }
+            );
             (
                 [
                     (header::CONTENT_TYPE, "application/octet-stream".to_string()),
@@ -1124,14 +1196,11 @@ async fn api_files_download(AxPath(serial): AxPath<String>, Query(q): Query<Path
     }
 }
 
-async fn api_files_upload(
-    AxPath(serial): AxPath<String>,
-    mut multipart: Multipart,
-) -> Response {
+async fn api_files_upload(AxPath(serial): AxPath<String>, mut multipart: Multipart) -> Response {
     if !valid_serial(&serial) {
         return err_json(StatusCode::BAD_REQUEST, "bad serial");
     }
-    let tmp_dir = std::env::temp_dir().join("adb-manager-uploads");
+    let tmp_dir = uploads_dir();
     if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
@@ -1160,12 +1229,14 @@ async fn api_files_upload(
             }
             "file" => {
                 let original = field.file_name().unwrap_or("file").to_string();
-                let base = original
-                    .rsplit(|c| c == '/' || c == '\\')
+                let base: String = original
+                    .rsplit(['/', '\\'])
                     .next()
                     .unwrap_or("file")
                     .trim()
-                    .to_string();
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
                 if base.is_empty() || base == "." || base == ".." {
                     return err_json(StatusCode::BAD_REQUEST, "invalid file name");
                 }
@@ -1184,7 +1255,9 @@ async fn api_files_upload(
                             }
                         }
                         Ok(None) => break,
-                        Err(e) => return err_json(StatusCode::BAD_REQUEST, format!("upload error: {e}")),
+                        Err(e) => {
+                            return err_json(StatusCode::BAD_REQUEST, format!("upload error: {e}"))
+                        }
                     }
                 }
                 let _ = file.flush().await;
@@ -1211,12 +1284,18 @@ struct PathRequest {
     path: String,
 }
 
-async fn api_files_delete(AxPath(serial): AxPath<String>, Json(body): Json<PathRequest>) -> Response {
+async fn api_files_delete(
+    AxPath(serial): AxPath<String>,
+    Json(body): Json<PathRequest>,
+) -> Response {
     if !valid_serial(&serial) {
         return err_json(StatusCode::BAD_REQUEST, "bad serial");
     }
-    let path = body.path.trim();
-    if !valid_remote_path(path) || path == "/" || path.matches('/').count() < 2 {
+    let path = body.path.trim().trim_end_matches('/');
+    const PROTECTED: [&str; 9] = [
+        "/", "/system", "/vendor", "/data", "/proc", "/sys", "/dev", "/sdcard", "/storage",
+    ];
+    if !valid_remote_path(path) || PROTECTED.contains(&path) || path.matches('/').count() < 2 {
         return err_json(StatusCode::BAD_REQUEST, "refusing to delete this path");
     }
     let cmd = format!("rm -rf {}", sh_quote(path));
@@ -1224,13 +1303,20 @@ async fn api_files_delete(AxPath(serial): AxPath<String>, Json(body): Json<PathR
         Ok(out) if out.exit == 0 => ok_json(json!({"ok": true})),
         Ok(out) => err_json(
             StatusCode::BAD_GATEWAY,
-            if out.stderr.trim().is_empty() { "delete failed".into() } else { out.stderr.trim().to_string() },
+            if out.stderr.trim().is_empty() {
+                "delete failed".into()
+            } else {
+                out.stderr.trim().to_string()
+            },
         ),
         Err(e) => adb_err(e),
     }
 }
 
-async fn api_files_mkdir(AxPath(serial): AxPath<String>, Json(body): Json<PathRequest>) -> Response {
+async fn api_files_mkdir(
+    AxPath(serial): AxPath<String>,
+    Json(body): Json<PathRequest>,
+) -> Response {
     if !valid_serial(&serial) {
         return err_json(StatusCode::BAD_REQUEST, "bad serial");
     }
@@ -1243,7 +1329,11 @@ async fn api_files_mkdir(AxPath(serial): AxPath<String>, Json(body): Json<PathRe
         Ok(out) if out.exit == 0 => ok_json(json!({"ok": true, "path": path})),
         Ok(out) => err_json(
             StatusCode::BAD_GATEWAY,
-            if out.stderr.trim().is_empty() { "mkdir failed".into() } else { out.stderr.trim().to_string() },
+            if out.stderr.trim().is_empty() {
+                "mkdir failed".into()
+            } else {
+                out.stderr.trim().to_string()
+            },
         ),
         Err(e) => adb_err(e),
     }
@@ -1283,7 +1373,8 @@ async fn api_app_clear(AxPath(serial): AxPath<String>, Json(body): Json<AppReque
         Ok(out) => {
             let text = format!("{}{}", out.stdout, out.stderr);
             let ok = text.contains("Success");
-            let message = last_meaningful_line(text.trim()).unwrap_or_else(|| "pm clear failed".into());
+            let message =
+                last_meaningful_line(text.trim()).unwrap_or_else(|| "pm clear failed".into());
             ok_json(json!({"ok": ok, "message": message}))
         }
         Err(e) => adb_err(e),
@@ -1320,7 +1411,10 @@ async fn api_app_info(AxPath(serial): AxPath<String>, Query(q): Query<AppInfoQue
     let version_name = find("versionName=");
     let version_code = find_token("versionCode=");
     if version_name.is_none() && version_code.is_none() {
-        return err_json(StatusCode::NOT_FOUND, format!("{} was not found on the device", q.package));
+        return err_json(
+            StatusCode::NOT_FOUND,
+            format!("{} was not found on the device", q.package),
+        );
     }
     ok_json(json!({
         "ok": true,
@@ -1340,10 +1434,7 @@ async fn api_app_info(AxPath(serial): AxPath<String>, Query(q): Query<AppInfoQue
 // WebSockets
 // ---------------------------------------------------------------------------
 
-async fn ws_events(
-    State(state): State<Arc<AppState>>,
-    ws: WebSocketUpgrade,
-) -> Response {
+async fn ws_events(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |socket| handle_events(state, socket))
 }
 
@@ -1394,10 +1485,7 @@ struct ShellQuery {
     term: Option<String>,
 }
 
-async fn ws_shell(
-    Query(q): Query<ShellQuery>,
-    ws: WebSocketUpgrade,
-) -> Response {
+async fn ws_shell(Query(q): Query<ShellQuery>, ws: WebSocketUpgrade) -> Response {
     if !valid_serial(&q.serial) {
         return err_json(StatusCode::BAD_REQUEST, "bad serial");
     }
@@ -1544,22 +1632,25 @@ async fn ws_logcat(Query(q): Query<LogcatQuery>, ws: WebSocketUpgrade) -> Respon
 async fn logcat_bridge(socket: WebSocket, serial: String) {
     use tokio::io::AsyncReadExt;
     let logcat_cmd = "logcat -v time -T 200 2>/dev/null || logcat -v time";
-    let mut stream = match protocol::open_service(&serial, &format!("shell,v2,raw:{logcat_cmd}")).await {
-        Ok(s) => s,
-        Err(_) => match protocol::open_service(&serial, &format!("shell:{logcat_cmd}")).await {
+    let mut stream =
+        match protocol::open_service(&serial, &format!("shell,v2,raw:{logcat_cmd}")).await {
             Ok(s) => s,
-            Err(e) => {
-                let mut socket = socket;
-                let _ = socket
-                    .send(Message::Text(
-                        json!({"t": "error", "message": e.to_string()}).to_string().into(),
-                    ))
-                    .await;
-                let _ = socket.close().await;
-                return;
-            }
-        },
-    };
+            Err(_) => match protocol::open_service(&serial, &format!("shell:{logcat_cmd}")).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let mut socket = socket;
+                    let _ = socket
+                        .send(Message::Text(
+                            json!({"t": "error", "message": e.to_string()})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    let _ = socket.close().await;
+                    return;
+                }
+            },
+        };
     let (mut ws_tx, mut ws_rx) = socket.split();
     // Reader task: device -> websocket
     let mut reader = tokio::spawn(async move {
@@ -1586,7 +1677,11 @@ async fn logcat_bridge(socket: WebSocket, serial: String) {
                         match stream.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                if ws_tx.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
+                                if ws_tx
+                                    .send(Message::Binary(buf[..n].to_vec().into()))
+                                    .await
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -1600,7 +1695,9 @@ async fn logcat_bridge(socket: WebSocket, serial: String) {
                 }
                 match id {
                     1 | 2 => {
-                        if !data.is_empty() && ws_tx.send(Message::Binary(data.into())).await.is_err() {
+                        if !data.is_empty()
+                            && ws_tx.send(Message::Binary(data.into())).await.is_err()
+                        {
                             break;
                         }
                     }
@@ -1680,64 +1777,157 @@ async fn static_handler(uri: Uri) -> Response {
         .into_response()
 }
 
-async fn auth_middleware(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let Some(token) = state.token.clone().filter(|t| !t.is_empty()) else {
-        return next.run(req).await;
-    };
-    let mut provided: Option<String> = None;
-    if let Some(value) = req
+fn host_only(host_header: &str) -> String {
+    let h = host_header.trim().to_ascii_lowercase();
+    if let Some(rest) = h.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("").to_string();
+    }
+    match h.rsplit_once(':') {
+        Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) => name.to_string(),
+        _ => h,
+    }
+}
+
+fn origin_host(origin: &str) -> Option<String> {
+    let rest = origin.split_once("://").map(|(_, r)| r)?;
+    let authority = rest.split('/').next().unwrap_or("");
+    Some(host_only(authority))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn auth_middleware(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    // Guard against DNS rebinding: only answer on hosts we actually serve.
+    let host_header = req
         .headers()
-        .get(header::AUTHORIZATION)
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if !state.allow_any_host {
+        let host = host_only(&host_header);
+        if host.is_empty() || !state.allowed_hosts.iter().any(|h| h == &host) {
+            return (
+                StatusCode::FORBIDDEN,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                "forbidden host",
+            )
+                .into_response();
+        }
+    }
+    // Cross-site browser requests must come from the UI's own origin.
+    if let Some(origin) = req
+        .headers()
+        .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
     {
-        provided = value.strip_prefix("Bearer ").map(|s| s.to_string());
-    }
-    if provided.is_none() {
-        if let Some(query) = req.uri().query() {
-            for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    if k == "token" {
-                        provided = Some(v.to_string());
-                    }
-                }
+        let origin_ok = match origin_host(origin) {
+            Some(h) if state.allow_any_host => {
+                h == host_only(&host_header) || state.allowed_hosts.iter().any(|a| a == &h)
             }
+            Some(h) => h == host_only(&host_header),
+            None => false,
+        };
+        if !origin_ok {
+            return (
+                StatusCode::FORBIDDEN,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                "forbidden origin",
+            )
+                .into_response();
         }
     }
-    if provided.is_none() {
-        if let Some(cookie) = req
+
+    // Access token (required when bound beyond loopback, or when configured).
+    if let Some(token) = state.token.clone().filter(|t| !t.is_empty()) {
+        let mut provided: Option<String> = None;
+        if let Some(value) = req
             .headers()
-            .get(header::COOKIE)
+            .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
         {
-            for part in cookie.split(';') {
-                if let Some((k, v)) = part.trim().split_once('=') {
-                    if k == "adb_token" {
-                        provided = Some(v.to_string());
+            provided = value.strip_prefix("Bearer ").map(|s| s.to_string());
+        }
+        if provided.is_none() {
+            if let Some(query) = req.uri().query() {
+                for pair in query.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if k == "token" {
+                            provided = Some(v.to_string());
+                        }
                     }
                 }
             }
         }
-    }
-    if provided.as_deref() == Some(token.as_str()) {
-        let mut response = next.run(req).await;
-        if let Ok(cookie) = HeaderValue::from_str(&format!(
-            "adb_token={token}; Path=/; HttpOnly; SameSite=Lax"
-        )) {
-            response.headers_mut().append(header::SET_COOKIE, cookie);
+        if provided.is_none() {
+            if let Some(cookie) = req
+                .headers()
+                .get(header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+            {
+                for part in cookie.split(';') {
+                    if let Some((k, v)) = part.trim().split_once('=') {
+                        if k == "adb_token" {
+                            provided = Some(v.to_string());
+                        }
+                    }
+                }
+            }
         }
-        response
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            "<h3>ADB Manager</h3><p>Unauthorized. Open the URL printed by the daemon, including its <code>?token=…</code> parameter.</p>",
-        )
-            .into_response()
+        if !provided
+            .as_deref()
+            .map(|p| constant_time_eq(p.as_bytes(), token.as_bytes()))
+            .unwrap_or(false)
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                "<h3>ADB Manager</h3><p>Unauthorized. Open the URL printed by the daemon, including its <code>?token=…</code> parameter.</p>",
+            )
+                .into_response();
+        }
     }
+
+    let path = req.uri().path().to_string();
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
+    if path.starts_with("/api/") {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    if state.token.is_some() {
+        if let Some(token) = &state.token {
+            if let Ok(cookie) = HeaderValue::from_str(&format!(
+                "adb_token={token}; Path=/; HttpOnly; SameSite=Lax"
+            )) {
+                headers.append(header::SET_COOKIE, cookie);
+            }
+        }
+    }
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -1760,7 +1950,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/devices/{serial}/overview", get(api_overview))
         .route("/devices/{serial}/stats", get(api_stats))
         .route("/devices/{serial}/screenshot", get(api_screenshot))
-        .route("/devices/{serial}/screenshot/save", post(api_screenshot_save))
+        .route(
+            "/devices/{serial}/screenshot/save",
+            post(api_screenshot_save),
+        )
         .route("/devices/{serial}/control", post(api_control))
         .route("/devices/{serial}/files", get(api_files_list))
         .route("/devices/{serial}/files/download", get(api_files_download))
@@ -1790,11 +1983,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(ws_routes)
         .nest("/api", api)
         .fallback(static_handler)
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
         .with_state(state)
 }
 
 pub async fn serve(listener: tokio::net::TcpListener, state: Arc<AppState>) -> std::io::Result<()> {
+    cleanup_uploads();
     spawn_monitor(state.clone());
     let app = router(state);
     axum::serve(listener, app).await

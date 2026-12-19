@@ -92,7 +92,7 @@ pub fn add(name: &str, address: &str) -> Result<Vec<SavedDevice>> {
     } else {
         list.push(SavedDevice {
             name: if name.is_empty() {
-                format!("{host}")
+                host.to_string()
             } else {
                 name.to_string()
             },
@@ -120,10 +120,22 @@ mod tests {
 
     #[test]
     fn parses_addresses() {
-        assert_eq!(parse_address("192.168.1.5"), Some(("192.168.1.5".into(), 5555)));
-        assert_eq!(parse_address("192.168.1.5:5556"), Some(("192.168.1.5".into(), 5556)));
-        assert_eq!(parse_address("[fe80::1]:5557"), Some(("fe80::1".into(), 5557)));
-        assert_eq!(parse_address(" [fe80::1]:5557 "), Some(("fe80::1".into(), 5557)));
+        assert_eq!(
+            parse_address("192.168.1.5"),
+            Some(("192.168.1.5".into(), 5555))
+        );
+        assert_eq!(
+            parse_address("192.168.1.5:5556"),
+            Some(("192.168.1.5".into(), 5556))
+        );
+        assert_eq!(
+            parse_address("[fe80::1]:5557"),
+            Some(("fe80::1".into(), 5557))
+        );
+        assert_eq!(
+            parse_address(" [fe80::1]:5557 "),
+            Some(("fe80::1".into(), 5557))
+        );
         assert_eq!(parse_address("tv.local"), Some(("tv.local".into(), 5555)));
         assert_eq!(parse_address(""), None);
         assert_eq!(parse_address("bad host"), None);

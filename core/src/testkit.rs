@@ -78,7 +78,8 @@ async fn write_fail<W: AsyncWrite + Unpin>(w: &mut W, msg: &str) -> io::Result<(
 }
 
 async fn write_payload<W: AsyncWrite + Unpin>(w: &mut W, text: &str) -> io::Result<()> {
-    w.write_all(format!("{:04x}", text.len()).as_bytes()).await?;
+    w.write_all(format!("{:04x}", text.len()).as_bytes())
+        .await?;
     w.write_all(text.as_bytes()).await
 }
 
@@ -131,7 +132,11 @@ async fn handle_conn(
         } else if let Some(addr) = service.strip_prefix("host:disconnect:") {
             host_reply(&mut wr, &format!("disconnected {addr}")).await?;
         } else if let Some(rest) = service.strip_prefix("host:pair:") {
-            host_reply(&mut wr, &format!("Successfully paired to {rest} [guid=test]")).await?;
+            host_reply(
+                &mut wr,
+                &format!("Successfully paired to {rest} [guid=test]"),
+            )
+            .await?;
         } else if let Some(serial) = service.strip_prefix("host:transport:") {
             write_okay(&mut wr).await?;
             let Some(device_service) = read_request(&mut rd).await? else {
@@ -186,7 +191,11 @@ fn fake_command(cmd: &str) -> (Vec<u8>, String, u8) {
         }
     } else if cmd.starts_with("pm uninstall") {
         if cmd.contains("com.system.locked") {
-            (b"Failure [DELETE_FAILED_INTERNAL_ERROR]\n".to_vec(), String::new(), 1)
+            (
+                b"Failure [DELETE_FAILED_INTERNAL_ERROR]\n".to_vec(),
+                String::new(),
+                1,
+            )
         } else {
             text("Success\n")
         }
@@ -198,14 +207,24 @@ fn fake_command(cmd: &str) -> (Vec<u8>, String, u8) {
         } else {
             text("Google\nPixel 7\n14\n34\npanther\n")
         }
-    } else if cmd.starts_with("rm ") {
-        text("")
-    } else if cmd.starts_with("mkdir ") || cmd.starts_with("am force-stop") {
+    } else if cmd.starts_with("rm ")
+        || cmd.starts_with("mkdir ")
+        || cmd.starts_with("am force-stop")
+    {
         text("")
     } else if cmd.starts_with("pm clear") {
         text("Success\n")
     } else if cmd.starts_with("screencap -p") {
-        (b"\x89PNG\r\n\x1a\nFAKEPNGDATA".to_vec(), String::new(), 0)
+        (
+            vec![
+                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
+                1, 8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100,
+                248, 15, 0, 1, 5, 1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+                130,
+            ],
+            String::new(),
+            0,
+        )
     } else if cmd.contains("@@BAT") {
         text("@@BAT\nlevel: 80\nstatus: 2\ntemperature: 300\nAC powered: true\n@@DF\nFilesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/dm-6 1000000 600000 400000 60% /data\n@@MEM\nMemTotal: 2000000 kB\nMemFree: 500000 kB\nMemAvailable: 800000 kB\n@@IP\n2: wlan0: <BROADCAST>\n    inet 192.168.1.50/24 brd 192.168.1.255 scope global wlan0\n@@UP\n12345.67 100.00\n")
     } else if cmd.contains("__ADB_OK__") {
@@ -258,7 +277,9 @@ async fn shell_pty_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 return Ok(());
             }
             5 => {
-                let text = String::from_utf8_lossy(&data).trim_end_matches('\0').to_string();
+                let text = String::from_utf8_lossy(&data)
+                    .trim_end_matches('\0')
+                    .to_string();
                 let dims = text.split(',').next().unwrap_or("");
                 if let Some((r, c)) = dims.split_once('x') {
                     if let (Ok(r), Ok(c)) = (r.parse(), c.parse()) {
@@ -322,7 +343,10 @@ async fn sync_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             }
             b"DONE" => {
                 if let Some((remote, mode, data)) = current.take() {
-                    pushed.lock().unwrap().push(PushedFile { remote, mode, data });
+                    pushed
+                        .lock()
+                        .unwrap()
+                        .push(PushedFile { remote, mode, data });
                 }
                 wr.write_all(b"OKAY").await?;
                 wr.write_all(&0u32.to_le_bytes()).await?;

@@ -56,6 +56,22 @@ The phone side is plain Android: enable *Developer options → USB debugging* (a
 *Wireless debugging* for Wi-Fi). The app only talks to the device through the
 standard adb server on your own machine.
 
+## Privacy & security
+
+- Localhost-only daemon; non-loopback binds automatically require a random
+  128-bit token.
+- Host-header and Origin checks defend the local API against DNS rebinding and
+  cross-site requests, with nosniff / no-referrer / frame-deny / CSP headers on
+  every response.
+- No telemetry, analytics, accounts or cloud services. The only network traffic
+  is Google's official platform-tools download (only when no `adb` is present
+  and you ask for setup), the local adb server, and device connections you make.
+- Personal data (saved devices, screenshots you save) stays on your machine;
+  the repository and app bundles ship with no saved devices or identifying
+  information.
+
+See [`SECURITY.md`](SECURITY.md) for the full notes and vulnerability reporting.
+
 ## Quick start
 
 ### One-command install
@@ -77,7 +93,8 @@ standard adb server on your own machine.
 
 CI (`.github/workflows/ci.yml`) runs the tests on all three OSes and builds
 artifacts for macOS arm64 + x64, Windows x64 (installers) and Linux x64 (core)
-on every push.
+on every push. Pushing a tag like `v1.0.0` runs `.github/workflows/release.yml`,
+which builds all platform artifacts and attaches them to a GitHub Release.
 
 ### Desktop app (macOS / Windows)
 
@@ -94,8 +111,9 @@ npm run build        # tauri build — bundles the app
 Build outputs:
 
 - macOS: `target/release/bundle/macos/ADB Manager.app` and
-  `target/release/bundle/dmg/ADB Manager_0.1.0_aarch64.dmg` (arch depends on host).
-- Windows: `target/release/bundle/nsis/ADB Manager_0.1.0_x64-setup.exe` and
+  `target/release/bundle/dmg/ADB Manager_1.0.0_aarch64.dmg` (arch depends on host).
+  `./install.sh` copies the app to `~/Applications/ADB Manager.app`.
+- Windows: `target/release/bundle/nsis/ADB Manager_1.0.0_x64-setup.exe` and
   `target/release/bundle/msi/...`
 
 ### Browser / PWA mode (any OS, including Linux)
@@ -181,6 +199,14 @@ The fake server implements `host:version`, `host:devices-l`, `host:track-devices
 without a phone. Real devices were validated against the same flows by the unit
 tests of the protocol client; on a machine with `adb` and a device you can run
 `adb-manager-core doctor`.
+
+## License
+
+MIT — see [`LICENSE`](LICENSE). Third-party notices (xterm.js, Rust crates) are
+in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+ADB Manager is an independent project and is not affiliated with Google, Amazon,
+ADBLink or the Android Open Source Project.
 
 ## Notes and limits
 

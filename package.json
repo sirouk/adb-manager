@@ -1,8 +1,9 @@
 {
   "name": "adb-manager",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "ADB Manager: Android devices, app installs and shell. Desktop app + local PWA.",
+  "license": "MIT",
   "scripts": {
     "dev": "cargo run -p adb-manager-core -- serve --open",
     "core": "cargo run -p adb-manager-core --release -- serve --open",
@@ -13,6 +14,8 @@
     "test": "cargo test"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.13.1"
+    "@tauri-apps/cli": "^2.13.1",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0"
   }
 }

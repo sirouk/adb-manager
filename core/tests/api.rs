@@ -31,12 +31,19 @@ async fn http(
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("").to_string();
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or("")
+        .to_string();
     (status, body)
 }
 
 fn isolate_data_dir(dir: &tempfile::TempDir) {
-    std::env::set_var("ADB_MANAGER_DATA_DIR", dir.path().to_string_lossy().to_string());
+    std::env::set_var(
+        "ADB_MANAGER_DATA_DIR",
+        dir.path().to_string_lossy().to_string(),
+    );
 }
 
 fn parse_json(body: &str) -> serde_json::Value {
@@ -44,9 +51,9 @@ fn parse_json(body: &str) -> serde_json::Value {
 }
 
 /// Tests share ANDROID_ADB_SERVER_PORT, so they run one at a time.
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOCK.lock().await
 }
 
 async fn setup() -> (std::net::SocketAddr, testkit::FakeAdb, tempfile::TempDir) {
@@ -54,7 +61,9 @@ async fn setup() -> (std::net::SocketAddr, testkit::FakeAdb, tempfile::TempDir) 
     std::env::set_var("ANDROID_ADB_SERVER_PORT", fake.port.to_string());
     let dir = tempfile::tempdir().unwrap();
     isolate_data_dir(&dir);
-    let fake_adb = dir.path().join(if cfg!(windows) { "adb.exe" } else { "adb" });
+    let fake_adb = dir
+        .path()
+        .join(if cfg!(windows) { "adb.exe" } else { "adb" });
     std::fs::write(&fake_adb, b"#!/bin/sh\nexit 0\n").unwrap();
     let config = Config {
         port: 0,
@@ -74,7 +83,7 @@ async fn setup() -> (std::net::SocketAddr, testkit::FakeAdb, tempfile::TempDir) 
 
 #[tokio::test]
 async fn api_devices_packages_and_actions() {
-    let _guard = serial();
+    let _guard = serial().await;
     let (addr, _fake, _dir) = setup().await;
 
     let (status, body) = http(addr, "GET", "/api/status", None, b"").await;
@@ -83,7 +92,14 @@ async fn api_devices_packages_and_actions() {
     assert_eq!(v["adb"]["ready"], true);
     assert_eq!(v["devices"].as_array().unwrap().len(), 2);
 
-    let (_, body) = http(addr, "GET", "/api/devices/FAKE123/packages?kind=user", None, b"").await;
+    let (_, body) = http(
+        addr,
+        "GET",
+        "/api/devices/FAKE123/packages?kind=user",
+        None,
+        b"",
+    )
+    .await;
     let v = parse_json(&body);
     assert_eq!(v["ok"], true);
     assert_eq!(v["packages"].as_array().unwrap().len(), 2);
@@ -171,7 +187,7 @@ async fn api_devices_packages_and_actions() {
 
 #[tokio::test]
 async fn ws_events_and_shell() {
-    let _guard = serial();
+    let _guard = serial().await;
     let (addr, fake, _dir) = setup().await;
 
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
@@ -239,11 +255,13 @@ async fn ws_events_and_shell() {
 
 #[tokio::test]
 async fn auth_token_required_when_configured() {
-    let _guard = serial();
+    let _guard = serial().await;
     let fake = testkit::start_fake_adb(0).await.unwrap();
     std::env::set_var("ANDROID_ADB_SERVER_PORT", fake.port.to_string());
     let dir = tempfile::tempdir().unwrap();
-    let fake_adb = dir.path().join(if cfg!(windows) { "adb.exe" } else { "adb" });
+    let fake_adb = dir
+        .path()
+        .join(if cfg!(windows) { "adb.exe" } else { "adb" });
     std::fs::write(&fake_adb, b"x").unwrap();
     let state = server::build_state(&Config {
         port: 0,
@@ -273,15 +291,23 @@ async fn http_bytes(addr: std::net::SocketAddr, path: &str) -> (u16, Vec<u8>) {
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
-    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(buf.len());
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .unwrap_or(buf.len());
     let head = String::from_utf8_lossy(&buf[..split]).into_owned();
-    let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     (status, buf[split..].to_vec())
 }
 
 #[tokio::test]
 async fn api_stats_files_app_and_logcat() {
-    let _guard = serial();
+    let _guard = serial().await;
     let (addr, _fake, _dir) = setup().await;
 
     let (_, body) = http(addr, "GET", "/api/devices/FAKE123/stats", None, b"").await;
@@ -301,15 +327,25 @@ async fn api_stats_files_app_and_logcat() {
     assert_eq!(status, 200);
     assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
 
-    let (_, body) = http(addr, "GET", "/api/devices/FAKE123/files?path=/sdcard", None, b"").await;
+    let (_, body) = http(
+        addr,
+        "GET",
+        "/api/devices/FAKE123/files?path=/sdcard",
+        None,
+        b"",
+    )
+    .await;
     let v = parse_json(&body);
     assert_eq!(v["entries"][0]["name"], "Download");
     assert_eq!(v["entries"][0]["dir"], true);
     assert_eq!(v["entries"][1]["name"], "note.txt");
     assert_eq!(v["entries"][1]["size"], 42);
 
-    let (status, bytes) =
-        http_bytes(addr, "/api/devices/FAKE123/files/download?path=/sdcard/note.txt").await;
+    let (status, bytes) = http_bytes(
+        addr,
+        "/api/devices/FAKE123/files/download?path=/sdcard/note.txt",
+    )
+    .await;
     assert_eq!(status, 200);
     assert_eq!(bytes, b"hello from device\n");
 
@@ -364,9 +400,10 @@ async fn api_stats_files_app_and_logcat() {
     .await;
     assert_eq!(parse_json(&body)["ok"], true);
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/logcat?serial=FAKE123"))
-        .await
-        .unwrap();
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/logcat?serial=FAKE123"))
+            .await
+            .unwrap();
     let mut text = String::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline && !text.contains("FakeTag") {
@@ -378,4 +415,72 @@ async fn api_stats_files_app_and_logcat() {
     }
     assert!(text.contains("FakeTag"), "logcat stream: {text:?}");
     let _ = ws.close(None).await;
+}
+
+async fn raw_get(
+    addr: std::net::SocketAddr,
+    path: &str,
+    extra_headers: &str,
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req =
+        format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{extra_headers}\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (status, head.to_string(), body.to_string())
+}
+
+#[tokio::test]
+async fn security_host_origin_and_headers() {
+    let _guard = serial().await;
+    let (addr, _fake, _dir) = setup().await;
+
+    // Correct host works and carries hardening headers.
+    let (status, head, _) = raw_get(addr, "/api/status", "").await;
+    assert_eq!(status, 200);
+    assert!(head
+        .to_ascii_lowercase()
+        .contains("x-content-type-options: nosniff"));
+    assert!(head
+        .to_ascii_lowercase()
+        .contains("content-security-policy:"));
+    assert!(head.to_ascii_lowercase().contains("x-frame-options: deny"));
+    assert!(head
+        .to_ascii_lowercase()
+        .contains("cache-control: no-store"));
+
+    // DNS-rebinding host is rejected.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"GET /api/status HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).await.unwrap();
+    assert!(buf.starts_with("HTTP/1.1 403"), "unexpected: {buf}");
+
+    // Cross-site browser origin is rejected; same-origin is accepted.
+    let (status, _, _) = raw_get(addr, "/api/status", "Origin: http://evil.example\r\n").await;
+    assert_eq!(status, 403);
+    let (status, _, _) = raw_get(addr, "/api/status", &format!("Origin: http://{addr}\r\n")).await;
+    assert_eq!(status, 200);
+
+    // Protected top-level folders cannot be deleted.
+    let (_, body) = http(
+        addr,
+        "POST",
+        "/api/devices/FAKE123/files/delete",
+        Some("application/json"),
+        br#"{"path":"/sdcard"}"#,
+    )
+    .await;
+    assert_eq!(parse_json(&body)["ok"], false);
 }

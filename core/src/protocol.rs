@@ -52,10 +52,7 @@ pub struct Device {
 fn classify_connection(serial: &str) -> String {
     if serial.starts_with("emulator-") {
         "emulator".to_string()
-    } else if serial.contains(':')
-        || serial.contains("._adb-tls-")
-        || serial.starts_with("adb-")
-    {
+    } else if serial.contains(':') || serial.contains("._adb-tls-") || serial.starts_with("adb-") {
         "network".to_string()
     } else {
         "usb".to_string()
@@ -145,8 +142,8 @@ async fn read_exact_vec(stream: &mut TcpStream, len: usize) -> Result<Vec<u8>> {
 
 async fn read_hex_len(stream: &mut TcpStream) -> Result<usize> {
     let raw = read_exact_vec(stream, 4).await?;
-    let text = std::str::from_utf8(&raw)
-        .map_err(|_| AdbError::protocol("non-ascii length prefix"))?;
+    let text =
+        std::str::from_utf8(&raw).map_err(|_| AdbError::protocol("non-ascii length prefix"))?;
     usize::from_str_radix(text, 16)
         .map_err(|_| AdbError::protocol(format!("bad length prefix {text:?}")))
 }
@@ -407,8 +404,7 @@ pub async fn run_command(serial: &str, command: &str) -> Result<CommandOutput> {
                     Err(e) => return Err(e.into()),
                 }
                 let id = header[0];
-                let len =
-                    u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+                let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
                 if len > 64 * 1024 * 1024 {
                     return Err(AdbError::protocol("command output too large"));
                 }
@@ -542,8 +538,7 @@ pub async fn run_command_bytes(serial: &str, command: &str) -> Result<Vec<u8>> {
                     Err(e) => return Err(e.into()),
                 }
                 let id = header[0];
-                let len =
-                    u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+                let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
                 if len > 256 * 1024 * 1024 {
                     return Err(AdbError::protocol("command output too large"));
                 }
@@ -624,6 +619,10 @@ pub async fn enable_tcpip(serial: &str, port: u16) -> Result<()> {
     let mut stream = open_service(serial, &format!("tcpip:{port}")).await?;
     // The device restarts adbd; the response is either a short message or EOF.
     let mut buf = Vec::new();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), stream.read_to_end(&mut buf)).await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        stream.read_to_end(&mut buf),
+    )
+    .await;
     Ok(())
 }

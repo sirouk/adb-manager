@@ -198,13 +198,27 @@ impl AdbManager {
 
 async fn extract_zip(zip: &Path, dest: &Path) -> bool {
     // bsdtar (macOS / Windows 10+ / most Linux) reads zip archives.
-    if let Ok(out) = command("tar").arg("-xf").arg(zip).arg("-C").arg(dest).output().await {
+    if let Ok(out) = command("tar")
+        .arg("-xf")
+        .arg(zip)
+        .arg("-C")
+        .arg(dest)
+        .output()
+        .await
+    {
         if out.status.success() {
             return true;
         }
     }
     #[cfg(unix)]
-    if let Ok(out) = command("unzip").arg("-qo").arg(zip).arg("-d").arg(dest).output().await {
+    if let Ok(out) = command("unzip")
+        .arg("-qo")
+        .arg(zip)
+        .arg("-d")
+        .arg(dest)
+        .output()
+        .await
+    {
         if out.status.success() {
             return true;
         }
@@ -229,13 +243,10 @@ async fn extract_zip(zip: &Path, dest: &Path) -> bool {
 
 /// Extracts a display version such as "1.0.41" from `adb version`.
 pub async fn adb_version(adb: &Path) -> Option<String> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(5),
-        command(adb).arg("version").output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let output = tokio::time::timeout(Duration::from_secs(5), command(adb).arg("version").output())
+        .await
+        .ok()?
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -263,7 +274,11 @@ pub async fn ensure_server(adb: &Path) -> Result<()> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        return Err(AdbError::Adb(if !stderr.is_empty() { stderr } else { stdout }));
+        return Err(AdbError::Adb(if !stderr.is_empty() {
+            stderr
+        } else {
+            stdout
+        }));
     }
     // Give the server a moment to accept connections, then verify.
     for _ in 0..20 {

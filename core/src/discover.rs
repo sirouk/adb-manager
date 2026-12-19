@@ -82,13 +82,17 @@ fn discover_blocking(timeout: Duration) -> Result<Vec<Discovered>> {
                         }
                     };
                     // Prefer the tls-connect entry if the same name appears in both services.
-                    if kind == &"pairing" && found.get(&service).is_some() {
+                    if kind == &"pairing" && found.contains_key(&service) {
                         continue;
                     }
                     found.insert(
                         service.clone(),
                         Discovered {
-                            name: if name.is_empty() { service.clone() } else { name },
+                            name: if name.is_empty() {
+                                service.clone()
+                            } else {
+                                name
+                            },
                             service,
                             host,
                             port,
@@ -107,6 +111,8 @@ fn discover_blocking(timeout: Duration) -> Result<Vec<Discovered>> {
     }
     let _ = daemon.shutdown();
     let mut out: Vec<Discovered> = found.into_values().collect();
-    out.sort_by(|a, b| (a.kind != "connect", &a.host, a.port).cmp(&(b.kind != "connect", &b.host, b.port)));
+    out.sort_by(|a, b| {
+        (a.kind != "connect", &a.host, a.port).cmp(&(b.kind != "connect", &b.host, b.port))
+    });
     Ok(out)
 }

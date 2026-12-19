@@ -7,6 +7,11 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn random_token() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    // Fallback if the OS randomness source is unavailable.
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -18,7 +23,7 @@ fn random_token() -> String {
     x ^= x >> 27;
     x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^= x >> 31;
-    format!("{x:016x}")
+    format!("{:016x}{:016x}", x, (x >> 17) ^ nanos as u64)
 }
 
 fn usage() -> ! {
@@ -65,11 +70,7 @@ async fn main() {
     let mut adb_path: Option<PathBuf> = None;
     let mut open = false;
     let mut token_flag = false;
-    let mut i = if command == "serve" && args.first().map(|s| s == "serve").unwrap_or(false) {
-        1
-    } else {
-        1
-    };
+    let mut i = 1usize;
     let mut port_set = false;
     while i < args.len() {
         let arg = &args[i];
@@ -115,7 +116,10 @@ async fn main() {
             Some(path) => {
                 println!("adb binary: {}", path.display());
                 let version = adb::adb_version(&path).await;
-                println!("adb version: {}", version.unwrap_or_else(|| "unknown".into()));
+                println!(
+                    "adb version: {}",
+                    version.unwrap_or_else(|| "unknown".into())
+                );
                 match adb::ensure_server(&path).await {
                     Ok(()) => println!("adb server: running at {}", protocol::server_addr()),
                     Err(e) => println!("adb server: FAILED: {e}"),
@@ -175,7 +179,10 @@ async fn main() {
     if let Some(t) = &token {
         url = format!("http://{addr}/?token={t}");
     }
-    println!("ADB Manager core {} listening on {url}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "ADB Manager core {} listening on {url}",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("Press Ctrl+C to stop.");
     if config.open_browser {
         server::open_in_browser(&url);
